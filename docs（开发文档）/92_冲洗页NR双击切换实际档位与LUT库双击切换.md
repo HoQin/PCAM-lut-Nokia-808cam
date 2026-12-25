@@ -1,4 +1,4 @@
-﻿﻿﻿﻿﻿﻿# 92：冲洗页NR双击切换实际生效档（0档↔调整档）与 LUT库双击切换
+﻿﻿﻿﻿﻿﻿﻿# 92：冲洗页NR双击切换实际生效档（0档↔调整档）与 LUT库双击切换
 
 日期：2026-12-23（07:15 实际档位切换；07:30 按真机日志修复双击容错/首屏耗时；07:32 含素材库双击；07:39 日志后回撤LUT库阈值并修复原片视图/确认慢，07:48重编；08:17按用户指定改为全尺寸LUT底图缓存+最新NR即时续跑，08:25重编；08:36日志后做调NR锁屏排查，08:43滑块上移试验；用户确认未碰实体键后08:46回退上移、保留诊断重编；08:52日志后09:03修预览失效/0档确认卡顿；09:06加失焦屏幕/自动锁/BOOST节拍探针；09:12日志复查未复现黑屏，四滑块数字改墨迹包围盒居中，09:19重编；09:31新增素材库缩略图持久缓存/离页停止/删除同步，及选LUT立即全尺寸预执行/改选取消清理/确认原子落盘；10:06全面审查修复P1确认等待死锁/P2拍摄与LUT预执行抢WORKER等；10:13继续修残余：内存缩略图STAMP/磁盘配额清扫/P1后台确认自动恢复；明确LUT多份成片_LUT2…不覆盖）。用户最初要求“冲洗页质感调节后可双击归零、再双击恢复调整；不重新读条、无缝；LUT库效果/原片同理”，随后明确纠正语义：
 - 双击切到0档后按**无参数/未调节**处理；点确定/保存应按0档执行；
@@ -66,10 +66,10 @@
 
 | 稳定包 | 字节 | SHA-256 |
 |---|---:|---|
-| 808 内置LUT `PCAM_V1.22-808-内置LUT版.SIS` | 14,627,580 | `64FA90CF5D88E921AB608ADAB1003E2BDD34E35C981C645975F51237A7C27FC7` |
-| 808 无内置 `PCAM_V1.22-808-无内置.SIS` | 957,220 | `A346869F4BF56110433A21D4FD490D8D9FEFA66E082A10B3BCA721067EE41F6C` |
-| N8 内置LUT `PCAM_R125-N8-内置LUT版.SIS` | 14,619,128 | `59BFF822901EFC05F36C32C74313364F8AC1312AD5B1143384948E225AC5AEFF` |
-| N8 无内置 `PCAM_R125-N8-无内置版.SIS` | 948,764 | `9EBE7B324A3D706655DB2FC184CA7D7168D45F038D44D1585CE58745091614A4` |
+| 808 内置LUT `PCAM_V1.22-808-内置LUT版.SIS` | 14,627,580 | `CDA32906A5FF30B8A87D05285E248751B5631FEA5504D5442F315BA6BF46DB9E` |
+| 808 无内置 `PCAM_V1.22-808-无内置.SIS` | 957,220 | `FB910EFA67F86353C41803D08FE8CF54BE8A505AED76DF3864A80301E4586849` |
+| N8 内置LUT `PCAM_R125-N8-内置LUT版.SIS` | 14,619,128 | `F7330A25DF78B993CF8A4653243CF946EA8810E990358EE252CC7F58097262EA` |
+| N8 无内置 `PCAM_R125-N8-无内置版.SIS` | 948,764 | `72245407064CA16683BBF562F0323DD8ADFE76280A1E4F7370BF5A692495FEED` |
 
 - 上一稳定四包（纯画面显示对比版，语义已被本版纠正）备份 `ROLLBACK（回滚备份）\上一稳定版_20261223_纯画面对比版_实际档位切换前\`：808内置 `CC69D1BF…`（14,405,628）、808无内置 `2AC3A85F…`（735,264）、N8内置 `307D9F26…`（14,403,560）、N8无内置 `F87F05A6…`（733,196）。
 - 四变体全量编译通过；`D:\APP`输出与稳定包哈希一致；正常源码快照同步（两树 `PCAMWINDOW.CPP/.H`、MOC；808另含RSS；N8快照仅多VISION-BOLD.TTF保留）。
@@ -913,7 +913,7 @@
 - 用户反馈取景页顶部“尺寸画质”文字偏下，要求保持靠左、只修纵向；对比 LUT 入口按钮：两者同一 topFont（fnt(13,true)）、同 y=1 / 高 26、同一 txtInkLeftVCenteredFont 墨迹纵向居中。
 - 最终仅将右侧“尺寸画质”文字绘制矩形改为 `r2.translated(0, -1).adjusted(10, 0, -18, 0)`，保持左对齐（10px 左边距）；上移 1px 修正真机观感偏低。LUT 左按钮与两个箭头位置不变。
 - 上一轮误改的横向居中（txtInkCenteredFont）已回退；未改点击区、缓存签名及逻辑。
-- 2026-12-25 最终四包：808 内置 14,627,548 `64FA90CF5D88E921AB608ADAB1003E2BDD34E35C981C645975F51237A7C27FC7`；808 无内置 957,184 `A346869F4BF56110433A21D4FD490D8D9FEFA66E082A10B3BCA721067EE41F6C`；N8 内置 14,618,916 `59BFF822901EFC05F36C32C74313364F8AC1312AD5B1143384948E225AC5AEFF`；N8 无内置 948,552 `9EBE7B324A3D706655DB2FC184CA7D7168D45F038D44D1585CE58745091614A4`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
+- 2026-12-25 最终四包：808 内置 14,627,548 `CDA32906A5FF30B8A87D05285E248751B5631FEA5504D5442F315BA6BF46DB9E`；808 无内置 957,184 `FB910EFA67F86353C41803D08FE8CF54BE8A505AED76DF3864A80301E4586849`；N8 内置 14,618,916 `F7330A25DF78B993CF8A4653243CF946EA8810E990358EE252CC7F58097262EA`；N8 无内置 948,552 `72245407064CA16683BBF562F0323DD8ADFE76280A1E4F7370BF5A692495FEED`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
 
 ## 三·七十五、2026-12-25 取景 EV 页移植原生直方图（808 实时；N8 灰底静态）
 
@@ -921,7 +921,7 @@
 - **808 实时**：`paintEvent` 重建 `m_optBg` 后，取 `drawLiveFrame(bp,false,true)` 返回的可见画面矩形（4:3 居中 480×360 / 16:9 640×360，不含两侧深色底），按 Rec.601 亮度统计 256 档并相邻两档合成 128 根，按峰值归一到最高 64px；`m_histBins` 随新取景帧及 EV/WB/ISO 预览增益刷新；离开 EV 页或非 Ready 清空，无帧不画。
 - **N8 折中**：按此前要求 N8 选项页保持灰底/暂停取景器，因此 N8 的 EV 直方图取进入页面时最后一帧，用 `applyPreviewGains` 按当前 EV/WB 增益重算静态图；选 EV 后重算。它不是实时取景直方图。
 - **实现方式**：未调用 ECamHistogram / CustomInterface（原生走 `cameraControl.startHistogram()`）；Pcam 直接由预览帧统计，无新增权限或库。相关符号：`lumHistogram128`、`drawEvHistogram`、`PCamWindow::m_histBins`、`histBinsFromPreviewFrame`（仅 N8）。
-- **2026-12-25 直方图版四包**：808 内置 14,629,276 `64FA90CF5D88E921AB608ADAB1003E2BDD34E35C981C645975F51237A7C27FC7`；808 无内置 958,912 `A346869F4BF56110433A21D4FD490D8D9FEFA66E082A10B3BCA721067EE41F6C`；N8 内置 14,620,788 `59BFF822901EFC05F36C32C74313364F8AC1312AD5B1143384948E225AC5AEFF`；N8 无内置 950,424 `9EBE7B324A3D706655DB2FC184CA7D7168D45F038D44D1585CE58745091614A4`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
+- **2026-12-25 直方图版四包**：808 内置 14,629,276 `CDA32906A5FF30B8A87D05285E248751B5631FEA5504D5442F315BA6BF46DB9E`；808 无内置 958,912 `FB910EFA67F86353C41803D08FE8CF54BE8A505AED76DF3864A80301E4586849`；N8 内置 14,620,788 `F7330A25DF78B993CF8A4653243CF946EA8810E990358EE252CC7F58097262EA`；N8 无内置 950,424 `72245407064CA16683BBF562F0323DD8ADFE76280A1E4F7370BF5A692495FEED`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
 
 ## 三·七十六、2026-12-25 左栏选项页 400ms OutCubic 转场（保留现有界面/交互，不改布局）
 
@@ -929,4 +929,10 @@
 - 进入：先抓主界面无左栏底图 `fromBg` + `m_bar`；切到 SOpt 后抓当前选项底图 `toBg`（808 `m_optBg`；N8 既定灰底）+ 透明滚轮层 `wheel`（`drawOpt` 渲染到透明图）。400ms，OutCubic：`t = 1 - (1-p)^3`。逐帧：画 `toBg`；叠 `fromBg`（opacity `1-t`）；左栏右移 96px 并淡出（opacity `1-t`）；滚轮层从 x=-120px 滑入（opacity `t`）。退出反向：左栏从 +96px 滑回 x=0 并淡入，滚轮层向左 -120px 滑出并淡出。
 - 实现：`m_optTransT` 16ms 定时器 + `drawOptTransition`；只存 4 张 640×360 快照（约 3.6MB，完成后引用清空）；动画期间 `onFrame` 不再 update，paint 只 blit 快照；打开时把 `m_inputBlockedUntil` 延至 430ms，关闭沿用 openSurface 的 600ms 冷却；切后台 `setForeground(false)` 立即结束转场。808 将原 SOpt 背景构建抽为 `ensureOptBgSnapshot()`，供普通 paint 与转场共用（直方图逻辑不变）。
 - 边界：原生是 QML 场景图 GPU 属性动画；这里是 Qt Widgets 软件快照补间近似，帧率以 808 实机为准（未真机）。N8 的选项页保持灰底/暂停取景器，转场目标底图即灰底。
-- **2026-12-25 顺滑转场版四包**：808 内置 14,632,056 `64FA90CF5D88E921AB608ADAB1003E2BDD34E35C981C645975F51237A7C27FC7`；808 无内置 961,692 `A346869F4BF56110433A21D4FD490D8D9FEFA66E082A10B3BCA721067EE41F6C`；N8 内置 14,623,844 `59BFF822901EFC05F36C32C74313364F8AC1312AD5B1143384948E225AC5AEFF`；N8 无内置 953,480 `9EBE7B324A3D706655DB2FC184CA7D7168D45F038D44D1585CE58745091614A4`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
+- **2026-12-25 顺滑转场版四包**：808 内置 14,632,056 `CDA32906A5FF30B8A87D05285E248751B5631FEA5504D5442F315BA6BF46DB9E`；808 无内置 961,692 `FB910EFA67F86353C41803D08FE8CF54BE8A505AED76DF3864A80301E4586849`；N8 内置 14,623,844 `F7330A25DF78B993CF8A4653243CF946EA8810E990358EE252CC7F58097262EA`；N8 无内置 953,480 `72245407064CA16683BBF562F0323DD8ADFE76280A1E4F7370BF5A692495FEED`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
+
+### 2026-12-26 真机首轮反馈：转场“略微不丝滑”的减负
+
+- 真机日志 `E:\Pcam\diag\pcam_diag_20261226_013541.log`：`RSP tran frame` 首帧 31–118ms；`OPTRAN end` elapsed 400–453ms；选项页正常 `RSP paint` 57–104ms；`VF frames=30 avg fps=12.2`。首版每帧先画 toBg 再整屏叠 fromBg（alpha blend），再叠滚轮层/左栏，软件栅格下帧数不足。
+- 优化（交互、布局、页面状态、时长400ms、位移96px/120px、OutCubic 均不变）：① 前 72% 直接画源背景（opaque blit），只在最后 28% 做 fromBg→toBg 交叉淡入；② 透明滚轮层与左栏按 alpha 包围盒裁掉透明边（滚轮实际绘制面积大幅缩小），绘制时补回原偏移；③ `OPTRAN end` 增加 `frames/avgGap/maxGap`，便于下一份真机日志确认帧率。
+- **2026-12-26 转场减负版四包**：808 内置 14,633,028 `CDA32906A5FF30B8A87D05285E248751B5631FEA5504D5442F315BA6BF46DB9E`；808 无内置 962,664 `FB910EFA67F86353C41803D08FE8CF54BE8A505AED76DF3864A80301E4586849`；N8 内置 14,624,992 `F7330A25DF78B993CF8A4653243CF946EA8810E990358EE252CC7F58097262EA`；N8 无内置 954,628 `72245407064CA16683BBF562F0323DD8ADFE76280A1E4F7370BF5A692495FEED`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。

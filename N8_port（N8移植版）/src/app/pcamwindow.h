@@ -453,6 +453,8 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     bool m_optTrans, m_optTransClosing, m_optTransPrepared;
     qint64 m_optTransT0;
     QImage m_optTransFromBg, m_optTransToBg, m_optTransWheel, m_optTransBar;
+    QRect m_optTransWheelRect, m_optTransBarRect;   // 2026-12-26：透明边裁掉后的实际绘制区（减少 808 每帧 alpha 扫描）
+    int m_optTransFrames; qint64 m_optTransLastMs, m_optTransMaxGap;   // 2026-12-26：真机转场帧率日志
     QTimer *m_resumeT, *m_relockT;          // resumeVf / afRelock 单飞定时器（重复调度合并，防取景器多次重启）
     QTimer *m_fgCloseT;                     // 2026-12-23：短暂FG0宽限800ms，避免系统悬浮按钮/焦点抖动反复关开相机
 QTimer *m_afRetargetT;                   // v83：AF抢占后的排空等待单飞定时器（重排会取消旧等待，防旧singleShot提前消费新pending）

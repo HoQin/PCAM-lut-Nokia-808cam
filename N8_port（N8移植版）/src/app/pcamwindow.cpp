@@ -2340,7 +2340,7 @@ PCamWindow::PCamWindow(bool direct, QWidget *parent) : QWidget(parent),
     m_lutFoldRowsSel(-9999), m_lutFoldRowsCount(-1), m_optRowsSel(-9999),
     m_sat(0), m_contrast(0), m_bright(0), m_adjOpen(false), m_adjResetTap(false), m_pressSwallowed(false),
     m_devPending(false), m_devFade(false), m_devFadeT0(0), m_devFadeS(0), m_devFadeDur(3000), m_devRefine(false), m_devDelOutAfterSave(false),
-    m_optKind(0), m_optSel(-1), m_optScroll(0), m_optTransT(0), m_optTrans(false), m_optTransClosing(false), m_optTransPrepared(false), m_optTransT0(0),
+    m_optKind(0), m_optSel(-1), m_optScroll(0), m_optTransT(0), m_optTrans(false), m_optTransClosing(false), m_optTransPrepared(false), m_optTransT0(0), m_optTransFrames(0), m_optTransLastMs(0), m_optTransMaxGap(0),
     m_pressId(0), m_drag(false), m_scroll0(0),
     m_resizeTries(0), m_resizeGaveUp(false),
     m_railDirty(true), m_barDirty(true), m_firstPaintLogged(false), m_readyLogged(false), m_triedBaseline(false), m_postLossRecovery(false),
@@ -8617,12 +8617,33 @@ void PCamWindow::drawOpt(QPainter &p)
 // ================================================================ 2026-12-25 option-page 400ms OutCubic transition
 // 保留现有界面/交互与页面最终状态，只在现有 SMain ↔ SOpt 切换外叠一层预渲染快照补间。
 // 打开：左栏右移96px并淡出 + 滚轮层从左120px滑入；背景由主界面控制层淡到 N8 灰底。关闭反向。
+static QRect cropImageToOpaque(QImage &img)
+{
+    if (img.isNull()) return QRect();
+    const int w = img.width(), h = img.height();
+    const QImage::Format f = img.format();
+    if (f != QImage::Format_ARGB32_Premultiplied && f != QImage::Format_ARGB32) return QRect(0, 0, w, h);
+    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (int y = 0; y < h; ++y) {
+        const QRgb *ln = (const QRgb *)img.constScanLine(y);
+        for (int x = 0; x < w; ++x) {
+            if (qAlpha(ln[x]) != 0) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        }
+    }
+    if (x1 < x0) { img = QImage(); return QRect(); }
+    const QRect r(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+    if (r != QRect(0, 0, w, h)) img = img.copy(r);
+    return r;
+}
+
 QImage PCamWindow::renderOptionWheelOverlay()
 {
     QImage w(640, 360, QImage::Format_ARGB32_Premultiplied);
     w.fill(0);
     QPainter p(&w);
     drawOpt(p);
+    p.end();
+    m_optTransWheelRect = cropImageToOpaque(w);   // 2026-12-26：只保留实际字/箭头/直方图包围盒，减少 per-frame 透明混合面积
     return w;
 }
 
@@ -8638,6 +8659,7 @@ void PCamWindow::captureMainTransitionLayers(QImage &bg, QImage &bar)
     if (m_barDirty) buildBar();
     if (m_railDirty) buildRail();
     bar = m_bar;
+    m_optTransBarRect = cropImageToOpaque(bar);   // 2026-12-26：裁掉透明边（实际仅 x6..62）
     bg = QImage(640, 360, QImage::Format_ARGB32_Premultiplied);
     bg.fill(kInk.rgb());
     QPainter p(&bg);
@@ -8656,6 +8678,7 @@ void PCamWindow::startOptOpenTransition(const QImage &fromBg, const QImage &from
     m_optTransClosing = false;
     m_optTransPrepared = false;
     m_optTransT0 = QDateTime::currentMSecsSinceEpoch();
+    m_optTransFrames = 0; m_optTransLastMs = 0; m_optTransMaxGap = 0;
     m_optTrans = true;
     m_inputBlockedUntil = qMax(m_inputBlockedUntil, m_optTransT0 + 430);
     m_optTransT->start();
@@ -8679,6 +8702,7 @@ void PCamWindow::startPreparedOptCloseTransition()
     m_optTransPrepared = false;
     m_optTransClosing = true;
     m_optTransT0 = QDateTime::currentMSecsSinceEpoch();
+    m_optTransFrames = 0; m_optTransLastMs = 0; m_optTransMaxGap = 0;
     m_optTrans = true;
     m_inputBlockedUntil = qMax(m_inputBlockedUntil, m_optTransT0 + 430);
     m_optTransT->start();
@@ -8707,7 +8731,8 @@ void PCamWindow::onOptTransTick()
         m_optTrans = false;
         m_optTransPrepared = false;
         m_optTransFromBg = QImage(); m_optTransToBg = QImage(); m_optTransWheel = QImage(); m_optTransBar = QImage();
-        GLOG(QString("OPTRAN end closing=%1 elapsed=%2").arg(wasClosing ? 1 : 0).arg(el));
+        const int fr = m_optTransFrames;
+        GLOG(QString("OPTRAN end closing=%1 elapsed=%2 frames=%3 avgGap=%4ms maxGap=%5ms").arg(wasClosing ? 1 : 0).arg(el).arg(fr).arg(fr > 1 ? (el / (fr - 1)) : 0).arg((int)m_optTransMaxGap));
         update();
         return;
     }
@@ -8716,28 +8741,41 @@ void PCamWindow::onOptTransTick()
 
 void PCamWindow::drawOptTransition(QPainter &p)
 {
-    const qreal raw = qBound((qreal)0.0, (qreal)(QDateTime::currentMSecsSinceEpoch() - m_optTransT0) / (qreal)400.0, (qreal)1.0);
+    const qint64 nowMs = QDateTime::currentMSecsSinceEpoch();
+    if (m_optTransFrames > 0) {
+        const qint64 gap = nowMs - m_optTransLastMs;
+        if (gap > m_optTransMaxGap) m_optTransMaxGap = gap;
+    }
+    m_optTransLastMs = nowMs;
+    ++m_optTransFrames;
+    const qreal raw = qBound((qreal)0.0, (qreal)(nowMs - m_optTransT0) / (qreal)400.0, (qreal)1.0);
     const qreal u = 1.0 - raw;
     const qreal t = 1.0 - u * u * u;   // Easing.OutCubic
     p.save();
     p.setRenderHint(QPainter::Antialiasing, false);
     p.setRenderHint(QPainter::SmoothPixmapTransform, false);
-    p.drawImage(0, 0, m_optTransToBg);
-    if (t < 1.0 && !m_optTransFromBg.isNull()) {
-        p.setOpacity(1.0 - t);
-        p.drawImage(0, 0, m_optTransFromBg);
+    // 2026-12-26：只在最后 28% 交叉淡背景（前进→目标），前段直接画源背景（省一整屏 alpha blend，808 显著减负）
+    const qreal bgMix = qBound((qreal)0.0, (t - (qreal)0.72) / (qreal)0.28, (qreal)1.0);
+    if (bgMix <= 0.0) {
+        if (!m_optTransFromBg.isNull()) p.drawImage(0, 0, m_optTransFromBg);
+    } else if (bgMix >= 1.0) {
+        if (!m_optTransToBg.isNull()) p.drawImage(0, 0, m_optTransToBg);
+    } else {
+        if (!m_optTransToBg.isNull()) p.drawImage(0, 0, m_optTransToBg);
+        if (!m_optTransFromBg.isNull()) { p.setOpacity(1.0 - bgMix); p.drawImage(0, 0, m_optTransFromBg); }
     }
+    p.setOpacity(1.0);
     const qreal barOp = m_optTransClosing ? t : (1.0 - t);
-    if (barOp > 0.0 && !m_optTransBar.isNull()) {
+    if (barOp > 0.0 && !m_optTransBar.isNull() && !m_optTransBarRect.isEmpty()) {
         const int bdx = m_optTransClosing ? qRound(96.0 * (1.0 - t)) : qRound(96.0 * t);
         p.setOpacity(barOp);
-        p.drawImage(bdx, 0, m_optTransBar);
+        p.drawImage(bdx + m_optTransBarRect.x(), m_optTransBarRect.y(), m_optTransBar);
     }
     const qreal wheelOp = m_optTransClosing ? (1.0 - t) : t;
-    if (wheelOp > 0.0 && !m_optTransWheel.isNull()) {
+    if (wheelOp > 0.0 && !m_optTransWheel.isNull() && !m_optTransWheelRect.isEmpty()) {
         const int wdx = m_optTransClosing ? qRound(-120.0 * t) : qRound(-120.0 * (1.0 - t));
         p.setOpacity(wheelOp);
-        p.drawImage(wdx, 0, m_optTransWheel);
+        p.drawImage(wdx + m_optTransWheelRect.x(), m_optTransWheelRect.y(), m_optTransWheel);
     }
     p.restore();
 }
