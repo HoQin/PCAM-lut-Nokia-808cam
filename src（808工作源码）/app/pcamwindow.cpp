@@ -2335,7 +2335,7 @@ PCamWindow::PCamWindow(bool direct, QWidget *parent) : QWidget(parent),
     m_lutFoldRowsSel(-9999), m_lutFoldRowsCount(-1), m_optRowsSel(-9999),
     m_sat(0), m_contrast(0), m_bright(0), m_adjOpen(false), m_adjResetTap(false), m_pressSwallowed(false),
     m_devPending(false), m_devFade(false), m_devFadeT0(0), m_devFadeS(0), m_devFadeDur(3000), m_devRefine(false), m_devDelOutAfterSave(false),
-    m_optKind(0), m_optSel(-1), m_optScroll(0), m_optTransT(0), m_optTrans(false), m_optTransClosing(false), m_optTransPrepared(false), m_optTransT0(0), m_optTransFrames(0), m_optTransLastMs(0), m_optTransMaxGap(0),
+    m_optKind(0), m_optSel(-1), m_optScroll(0), m_optTransT(0), m_optTrans(false), m_optTransClosing(false), m_optTransPrepared(false), m_optTransSwallowTouch(false), m_optTransT0(0), m_optTransFrames(0), m_optTransLastMs(0), m_optTransMaxGap(0),
     m_pressId(0), m_drag(false), m_scroll0(0),
     m_resizeTries(0), m_resizeGaveUp(false),
     m_railDirty(true), m_barDirty(true), m_firstPaintLogged(false), m_readyLogged(false), m_triedBaseline(false), m_postLossRecovery(false),
@@ -4025,6 +4025,7 @@ void PCamWindow::onCaptured(const QString &path, int bytes, int err, int ms)
 // 实体键路由：Symbian 扫描码经 QKeyEvent::nativeScanCode 送达（此前版本无此路由，实体键全部失灵）
 void PCamWindow::keyPressEvent(QKeyEvent *e)
 {
+    if (m_optTrans) { e->accept(); return; }   // 2026-12-26：转场期间忽略实体键，防半按/快门在动画中切入
     if (e->isAutoRepeat()) return;   // r101：Qt S60 的 autorepeat 是 KeyRelease+KeyPress 成对 → 长按会反复 cancelAf/startAf；忽略 repeat
     const int sc = e->nativeScanCode();
     GLOG(QString("KEY press sc=0x%1 key=0x%2 repeat=%3").arg(sc, 0, 16).arg((uint)e->key(), 0, 16).arg(e->isAutoRepeat() ? 1 : 0));   // r101：验证用日志（真机 A/B）
@@ -4039,6 +4040,7 @@ void PCamWindow::keyPressEvent(QKeyEvent *e)
 
 void PCamWindow::keyReleaseEvent(QKeyEvent *e)
 {
+    if (m_optTrans) { e->accept(); return; }   // 2026-12-26：与 keyPress 成对吞掉，避免释放串到下一完整按键
     if (e->isAutoRepeat()) return;   // r101
     const int sc = e->nativeScanCode();
     if (sc) GLOG(QString("KEY release sc=0x%1 key=0x%2 repeat=%3").arg(sc, 0, 16).arg((uint)e->key(), 0, 16).arg(e->isAutoRepeat() ? 1 : 0));   // r101：验证用日志
@@ -5684,7 +5686,17 @@ bool PCamWindow::event(QEvent *e)
         if (m_galPinching || m_touchScr || m_galReanchor || m_galPinchTail) { m_galPinching = false; m_touchScr = false; m_galReanchor = false; m_galPinchTail = false; m_touchTapHandled = true; m_galPinchVel = 0; m_galPinchPrevT = 0; if (m_galZoomAnimT) m_galZoomAnimT->stop(); update(); }
     }
     if (e->type() == QEvent::TouchBegin || e->type() == QEvent::TouchUpdate || e->type() == QEvent::TouchEnd) {
-        if (m_optTrans) { e->accept(); return true; }   // 2026-12-25：400ms 转场期间吞掉触摸，防动画未结束误改选项
+        if (m_optTrans || m_optTransSwallowTouch) {   // 2026-12-25/26：转场中开始的触摸要整段吞到抬指，防动画结束后用旧 m_touchStart 触发选项
+            if (e->type() == QEvent::TouchBegin) m_optTransSwallowTouch = true;
+            if (e->type() == QEvent::TouchEnd) {
+                QTouchEvent *te0 = static_cast<QTouchEvent *>(e);
+                const QList<QTouchEvent::TouchPoint> &p0 = te0->touchPoints();
+                bool anyActive = false;
+                for (int k = 0; k < p0.size(); ++k) if (p0[k].state() != Qt::TouchPointReleased) { anyActive = true; break; }
+                if (!anyActive) m_optTransSwallowTouch = false;
+            }
+            e->accept(); return true;
+        }
         QTouchEvent *te = static_cast<QTouchEvent *>(e);
         const QList<QTouchEvent::TouchPoint> &pts = te->touchPoints();
         // 素材库全屏看图：双指缩放 / 单指移动；不再走列表滚动路径

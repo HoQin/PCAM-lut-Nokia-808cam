@@ -450,7 +450,7 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     QTimer *m_anim, *m_countT, *m_tick, *m_msgT, *m_cancelT, *m_kinT, *m_galT, *m_boostT, *m_devFinalT;
     // 2026-12-25：保留现有界面/交互，仅加左栏选项页 400ms OutCubic 转场（预渲染快照补间）
     QTimer *m_optTransT;
-    bool m_optTrans, m_optTransClosing, m_optTransPrepared;
+    bool m_optTrans, m_optTransClosing, m_optTransPrepared, m_optTransSwallowTouch;
     qint64 m_optTransT0;
     QImage m_optTransFromBg, m_optTransToBg, m_optTransWheel, m_optTransBar;
     QRect m_optTransWheelRect, m_optTransBarRect;   // 2026-12-26：透明边裁掉后的实际绘制区（减少 808 每帧 alpha 扫描）
