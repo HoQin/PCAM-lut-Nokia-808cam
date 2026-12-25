@@ -2335,7 +2335,7 @@ PCamWindow::PCamWindow(bool direct, QWidget *parent) : QWidget(parent),
     m_lutFoldRowsSel(-9999), m_lutFoldRowsCount(-1), m_optRowsSel(-9999),
     m_sat(0), m_contrast(0), m_bright(0), m_adjOpen(false), m_adjResetTap(false), m_pressSwallowed(false),
     m_devPending(false), m_devFade(false), m_devFadeT0(0), m_devFadeS(0), m_devFadeDur(3000), m_devRefine(false), m_devDelOutAfterSave(false),
-    m_optKind(0), m_optSel(-1), m_optScroll(0),
+    m_optKind(0), m_optSel(-1), m_optScroll(0), m_optTransT(0), m_optTrans(false), m_optTransClosing(false), m_optTransPrepared(false), m_optTransT0(0),
     m_pressId(0), m_drag(false), m_scroll0(0),
     m_resizeTries(0), m_resizeGaveUp(false),
     m_railDirty(true), m_barDirty(true), m_firstPaintLogged(false), m_readyLogged(false), m_triedBaseline(false), m_postLossRecovery(false),
@@ -2394,6 +2394,7 @@ PCamWindow::PCamWindow(bool direct, QWidget *parent) : QWidget(parent),
     m_msgT = new QTimer(this); m_msgT->setSingleShot(true); m_msgT->setInterval(4000); connect(m_msgT, SIGNAL(timeout()), this, SLOT(msgClear()));
     m_cancelT = new QTimer(this); m_cancelT->setInterval(1000); connect(m_cancelT, SIGNAL(timeout()), this, SLOT(onCancelTick()));
     m_kinT = new QTimer(this); m_kinT->setInterval(16); connect(m_kinT, SIGNAL(timeout()), this, SLOT(onKin()));
+    m_optTransT = new QTimer(this); m_optTransT->setInterval(16); connect(m_optTransT, SIGNAL(timeout()), this, SLOT(onOptTransTick()));   // 2026-12-25：选项页 400ms OutCubic 快照转场
     m_galZoomAnimT = new QTimer(this); m_galZoomAnimT->setInterval(16); connect(m_galZoomAnimT, SIGNAL(timeout()), this, SLOT(onGalZoomAnim()));   // 双击缩放动画16ms一帧；动画期间用view快图+关平滑，保证线性顺滑
     m_galT = new QTimer(this); m_galT->setInterval(50); connect(m_galT, SIGNAL(timeout()), this, SLOT(onGalTick()));   // v36：120→50ms，点击后全图解码/上屏更快到
     m_lutMarqT = new QTimer(this); m_lutMarqT->setInterval(80); connect(m_lutMarqT, SIGNAL(timeout()), this, SLOT(onLutMarq()));   // r48：LUT 名跑马灯
@@ -2976,6 +2977,7 @@ void PCamWindow::onFrame(const QImage &frame)
     m_frameSnap = frame;   // v55：帧随信号带回，UI不再跨线程读相机对象
     ++m_framesSnap;        // v58
     if (m_cam) m_cam->frameConsumed();   // v64/v79：只触碰QAtomicInt的ack；加空指针保护
+    if (m_optTrans) return;   // 2026-12-25：400ms 转场期间不触发取景刷新；用预渲染快照补间
     if (!m_firstPaintLogged) return;
     // 2026-12-24：选项页不再每帧跟随相机；背景用m_optBg，打开/选值/拖动结束dirtyAll重建，拖动只贴缓存
     if (m_surf == SOpt) {   // 滚动/吸附期间冻结旧背景，避免每个触摸事件/相机帧重建整屏；松手吸附后dirtyAll/update恢复实时
@@ -3109,6 +3111,7 @@ void PCamWindow::setForeground(bool fg)
     if (fg == m_fg) return;
     m_fg = fg;
     GLOG(QString("FOREGROUND %1").arg(fg));
+    if (!fg && m_optTrans) finishOptTransition();   // 2026-12-25：切后台立即结束选项页转场
     if (fg && m_fgCloseT && m_fgCloseT->isActive()) { m_fgCloseT->stop(); GLOG("FG1 within 800ms grace -> cancel deferred close; keep camera alive (no sensor reload)"); }
 #ifdef Q_OS_SYMBIAN
     TInt fgDisp = -1, fgBack = -1, fgBright = -1, fgAuto = -999, fgGu = -999, fgInact = -1;
@@ -4162,6 +4165,7 @@ void PCamWindow::openSurface(Surface s)
         if (!backPath.isEmpty()) { m_galReopenPath = backPath; s = SGallery; GLOG(QString("LUTCOLOR cancel -> back to gallery single path=%1").arg(backPath)); }
         else GLOG("LUTCOLOR cancel with empty pick path -> stay SMain");
     }
+    if (m_surf == SOpt && s == SMain && m_optKind != 6) prepareOptCloseTransition();   // 2026-12-25：现有界面/交互不变，仅先拍快照，返回后做 400ms 反向转场
     const bool wasGal = (m_surf == SGallery);
     const bool wasLut = (m_surf == SLut);
     // U9 审计修复：进素材库择图后直接取消返回 LUT、尚未选图时，结束临时快照；否则后续正常选 LUT 会在离页时被回滚。
@@ -4291,6 +4295,7 @@ void PCamWindow::openSurface(Surface s)
     // 2026-12-23视觉优先：从素材库取消择图回到LUT页，先视觉就绪；静置1600ms后才Low后台预执行
     if (s == SLut && m_surf == SLut && !m_lutPickPath.isEmpty() && m_lutOn && m_lut.isValid() && !m_lutPickSaving && m_lutPickPrepId == 0) scheduleLutPickPrep();
     update();   // r55：切页只重绘，不让 buildBar/buildRail 白重建（状态变化处已 dirtyAll）
+    if (m_optTransPrepared) startPreparedOptCloseTransition();
 }
 
 // 释放素材库：列表/缓存清空、停止解码定时器、回收已完成的解码线程（运行中的留给下次进入或析构收尾，绝不覆盖指针）
@@ -5679,6 +5684,7 @@ bool PCamWindow::event(QEvent *e)
         if (m_galPinching || m_touchScr || m_galReanchor || m_galPinchTail) { m_galPinching = false; m_touchScr = false; m_galReanchor = false; m_galPinchTail = false; m_touchTapHandled = true; m_galPinchVel = 0; m_galPinchPrevT = 0; if (m_galZoomAnimT) m_galZoomAnimT->stop(); update(); }
     }
     if (e->type() == QEvent::TouchBegin || e->type() == QEvent::TouchUpdate || e->type() == QEvent::TouchEnd) {
+        if (m_optTrans) { e->accept(); return true; }   // 2026-12-25：400ms 转场期间吞掉触摸，防动画未结束误改选项
         QTouchEvent *te = static_cast<QTouchEvent *>(e);
         const QList<QTouchEvent::TouchPoint> &pts = te->touchPoints();
         // 素材库全屏看图：双指缩放 / 单指移动；不再走列表滚动路径
@@ -5974,6 +5980,11 @@ void PCamWindow::paintEvent(QPaintEvent *ev)
 {
     QPainter p(this);
     p.setClipRegion(ev->region());
+    if (m_optTrans) {   // 2026-12-25：400ms OutCubic 转场；只 blit 预渲染层，不在动画里重建 m_bar/m_optBg
+        if (g_rspT0) { GLOG(QString("RSP tran frame %1ms after input (closing=%2)").arg(QDateTime::currentMSecsSinceEpoch() - g_rspT0).arg(m_optTransClosing ? 1 : 0)); g_rspT0 = 0; }
+        drawOptTransition(p);
+        return;
+    }
     if (m_surf == SLut && ev->region() != QRegion(rect())) {
         const QRect br = ev->region().boundingRect();
         GLOG(QString("PAINTLUT partial rects=%1 bbox=%2,%3 %4x%5").arg(ev->region().rectCount()).arg(br.x()).arg(br.y()).arg(br.width()).arg(br.height()));
@@ -5986,21 +5997,8 @@ void PCamWindow::paintEvent(QPaintEvent *ev)
     else if (m_surf == SSettings) drawSettings(p);
     else if (m_surf == SOpt) {
         // 用户要求：实时当前尺寸画面+当前调节效果；但每个触摸事件都重算整屏预览会卡。
-        // 按“相机帧号+全部预览参数”缓存一帧实时背景：新帧/改参数立即重建（真·实时），滚动中同帧直接贴缓存（顺滑）。
-        // 用 cover 铺满640x360，两侧不再残留取景框/右栏任何控件；无帧时铺深色。
-        const int isoEl = m_isoSimActive ? (int)m_isoClock.elapsed() : 999999;
-        const int fade = qBound(0, 1000 - isoEl * 2 / 5, 1000);
-        const int g16 = (m_isoSimActive && m_iso > 0 && isoEl < 2500) ? 65536 + (isoGain16(m_iso) - 65536) * fade / 1000 : 65536;
-        const bool optLive = camLive() && !m_frameSnap.isNull();
-        const QString optKey = QString("%1|%2|%3|%4|%5|%6|%7|%8").arg(m_framesSnap).arg(m_ev).arg(m_wb).arg(g16).arg(m_sat).arg(m_contrast).arg(m_bright).arg(optLive ? 1 : 0);
-        if (m_optBg.size() != QSize(640, 360) || m_optBgDirty || m_optBgKey != optKey) {
-            m_optBg = QImage(640, 360, QImage::Format_RGB32);
-            m_optBg.fill(QRgb(0x181818));
-            QRect optImg;
-            if (optLive) { QPainter bp(&m_optBg); optImg = drawLiveFrame(bp, false, true); }   // 按图片实际宽高比contain显示（4:3居中480x360/16:9满宽），两侧为纯深色底，绝不留取景框/右栏控件
-            if (m_optKind == 1) m_histBins = optImg.isNull() ? QByteArray() : lumHistogram128(m_optBg, optImg);   // EV 页实时直方图（只统计可见画面，不含两侧深色底）
-            m_optBgKey = optKey; m_optBgDirty = false;
-        }
+        // 背景缓存/直方图统一由 ensureOptBgSnapshot 构建；paint 与 400ms 转场共用同一份。
+        ensureOptBgSnapshot();
         p.drawImage(0, 0, m_optBg);
         drawOpt(p);
     }
@@ -6187,6 +6185,23 @@ QRect PCamWindow::drawLiveFrame(QPainter &p, bool cover, bool skipLut, bool forc
         if (disp.size() == t.size()) p.drawImage(t.topLeft(), disp); else p.drawImage(t, disp);
     }
     return t;
+}
+
+void PCamWindow::ensureOptBgSnapshot()
+{
+    const int isoEl = m_isoSimActive ? (int)m_isoClock.elapsed() : 999999;
+    const int fade = qBound(0, 1000 - isoEl * 2 / 5, 1000);
+    const int g16 = (m_isoSimActive && m_iso > 0 && isoEl < 2500) ? 65536 + (isoGain16(m_iso) - 65536) * fade / 1000 : 65536;
+    const bool optLive = camLive() && !m_frameSnap.isNull();
+    const QString optKey = QString("%1|%2|%3|%4|%5|%6|%7|%8").arg(m_framesSnap).arg(m_ev).arg(m_wb).arg(g16).arg(m_sat).arg(m_contrast).arg(m_bright).arg(optLive ? 1 : 0);
+    if (m_optBg.size() != QSize(640, 360) || m_optBgDirty || m_optBgKey != optKey) {
+        m_optBg = QImage(640, 360, QImage::Format_RGB32);
+        m_optBg.fill(QRgb(0x181818));
+        QRect optImg;
+        if (optLive) { QPainter bp(&m_optBg); optImg = drawLiveFrame(bp, false, true); }   // 按图片实际宽高比contain显示（4:3居中480x360/16:9满宽），两侧为纯深色底，绝不留取景框/右栏控件
+        if (m_optKind == 1) m_histBins = optImg.isNull() ? QByteArray() : lumHistogram128(m_optBg, optImg);   // EV 页实时直方图（只统计可见画面，不含两侧深色底）
+        m_optBgKey = optKey; m_optBgDirty = false;
+    }
 }
 
 // 画面调节面板：全屏只显示实时预览背景（铺满）+ 三条横向滑块（名称在滑块右上角，金色加粗）
@@ -8221,6 +8236,10 @@ void PCamWindow::openOpt(int kind)
     }
     if (kind == 6 && m_sizesSnap.isEmpty()) { GLOG("OPTOPEN(6) ignored: empty sizes"); return; }   // 防御：绝不建空尺寸页
     m_openSizeAfterReady = false;
+    if (m_optTrans) finishOptTransition();   // 防御：不留旧转场
+    QImage transFromBg, transFromBar;
+    const bool transAnimate = (kind != 6 && m_surf == SMain);   // 2026-12-25：仅左栏五按钮进选项页加 400ms OutCubic 转场；尺寸页/现有交互不变
+    if (transAnimate) captureMainTransitionLayers(transFromBg, transFromBar);
     if (m_surf == SMain) {   // v3.2：选项页也走统一 AF 清理；旧版绕过 openSurface，surf=5 的迟到结果会留下旧绿/旧锁
         if (m_af == 1) camSend(m_cam, CamEngine::CmdCancelAf);
         if (m_afFallback) camSend(m_cam, CamEngine::CmdSetFocusRange, m_focus);
@@ -8315,6 +8334,7 @@ void PCamWindow::openOpt(int kind)
     m_optBgDirty = true;   // 进入选项页重建一次背景缓存
     m_surf = SOpt;
     update();   // r55：同上，进选项页不再重建 bar/rail
+    if (transAnimate) startOptOpenTransition(transFromBg, transFromBar);
 }
 
 // r87：选项页滚动上限统一：尺寸页两列按 max(列行数)*44+44-258；普通页按行数*46-302（与 drawOpt 完全一致）
@@ -8505,6 +8525,140 @@ void PCamWindow::drawOpt(QPainter &p)
     p.restore();
     if (m_optKind == 1) drawEvHistogram(p, m_histBins);   // 2026-12-25：EV 页右下角原生样式直方图（空数据不画）
     // （辅助对焦开关已移入「设置」页）
+}
+
+// ================================================================ 2026-12-25 option-page 400ms OutCubic transition
+// 保留现有界面/交互与页面最终状态，只在现有 SMain ↔ SOpt 切换外叠一层预渲染快照补间。
+// 打开：左栏右移96px并淡出 + 滚轮层从左120px滑入；背景由主界面控制层淡到 SOpt 背景。关闭反向。
+// 结束后叠的终帧与正常 paint 一致，再接普通 paint；输入冷却沿用（400ms级）。
+QImage PCamWindow::renderOptionWheelOverlay()
+{
+    QImage w(640, 360, QImage::Format_ARGB32_Premultiplied);
+    w.fill(0);
+    QPainter p(&w);
+    drawOpt(p);
+    return w;
+}
+
+void PCamWindow::captureOptionTransitionLayers(QImage &bg, QImage &wheel)
+{
+#ifndef PCAM_TARGET_N8
+    ensureOptBgSnapshot();
+    bg = m_optBg;
+#else
+    bg = QImage(640, 360, QImage::Format_RGB32);
+    bg.fill((uint)qRgb(0x18, 0x18, 0x18));
+#endif
+    wheel = renderOptionWheelOverlay();
+}
+
+void PCamWindow::captureMainTransitionLayers(QImage &bg, QImage &bar)
+{
+    if (m_barDirty) buildBar();
+    if (m_railDirty) buildRail();
+    bar = m_bar;
+    bg = QImage(640, 360, QImage::Format_ARGB32_Premultiplied);
+    bg.fill(kInk.rgb());
+    QPainter p(&bg);
+    drawVf(p);
+    drawOverlays(p);
+    p.drawImage(480, 0, m_rail);
+}
+
+void PCamWindow::startOptOpenTransition(const QImage &fromBg, const QImage &fromBar)
+{
+    if (fromBg.isNull() || fromBar.isNull()) return;
+    if (m_optTrans) finishOptTransition();
+    m_optTransFromBg = fromBg;
+    m_optTransBar = fromBar;
+    captureOptionTransitionLayers(m_optTransToBg, m_optTransWheel);
+    m_optTransClosing = false;
+    m_optTransPrepared = false;
+    m_optTransT0 = QDateTime::currentMSecsSinceEpoch();
+    m_optTrans = true;
+    m_inputBlockedUntil = qMax(m_inputBlockedUntil, m_optTransT0 + 430);
+    m_optTransT->start();
+    update();
+    GLOG(QString("OPTRAN open start kind=%1 dur=400").arg(m_optKind));
+}
+
+void PCamWindow::prepareOptCloseTransition()
+{
+    if (m_optTrans) finishOptTransition();
+    captureOptionTransitionLayers(m_optTransFromBg, m_optTransWheel);
+    captureMainTransitionLayers(m_optTransToBg, m_optTransBar);
+    m_optTransClosing = true;
+    m_optTransPrepared = true;
+    GLOG(QString("OPTRAN close prepared kind=%1").arg(m_optKind));
+}
+
+void PCamWindow::startPreparedOptCloseTransition()
+{
+    if (!m_optTransPrepared) return;
+    m_optTransPrepared = false;
+    m_optTransClosing = true;
+    m_optTransT0 = QDateTime::currentMSecsSinceEpoch();
+    m_optTrans = true;
+    m_inputBlockedUntil = qMax(m_inputBlockedUntil, m_optTransT0 + 430);
+    m_optTransT->start();
+    update();
+    GLOG("OPTRAN close start dur=400");
+}
+
+void PCamWindow::finishOptTransition()
+{
+    if (m_optTransT) m_optTransT->stop();
+    const bool wasClosing = m_optTransClosing;
+    m_optTrans = false;
+    m_optTransPrepared = false;
+    m_optTransFromBg = QImage(); m_optTransToBg = QImage(); m_optTransWheel = QImage(); m_optTransBar = QImage();
+    update();
+    GLOG(QString("OPTRAN abort closing=%1").arg(wasClosing ? 1 : 0));
+}
+
+void PCamWindow::onOptTransTick()
+{
+    if (!m_optTrans) { m_optTransT->stop(); return; }
+    const qint64 el = QDateTime::currentMSecsSinceEpoch() - m_optTransT0;
+    if (el >= 400) {
+        const bool wasClosing = m_optTransClosing;
+        m_optTransT->stop();
+        m_optTrans = false;
+        m_optTransPrepared = false;
+        m_optTransFromBg = QImage(); m_optTransToBg = QImage(); m_optTransWheel = QImage(); m_optTransBar = QImage();
+        GLOG(QString("OPTRAN end closing=%1 elapsed=%2").arg(wasClosing ? 1 : 0).arg(el));
+        update();
+        return;
+    }
+    update();
+}
+
+void PCamWindow::drawOptTransition(QPainter &p)
+{
+    const qreal raw = qBound((qreal)0.0, (qreal)(QDateTime::currentMSecsSinceEpoch() - m_optTransT0) / (qreal)400.0, (qreal)1.0);
+    const qreal u = 1.0 - raw;
+    const qreal t = 1.0 - u * u * u;   // Easing.OutCubic
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, false);
+    p.setRenderHint(QPainter::SmoothPixmapTransform, false);
+    p.drawImage(0, 0, m_optTransToBg);   // destination base
+    if (t < 1.0 && !m_optTransFromBg.isNull()) {
+        p.setOpacity(1.0 - t);
+        p.drawImage(0, 0, m_optTransFromBg);
+    }
+    const qreal barOp = m_optTransClosing ? t : (1.0 - t);
+    if (barOp > 0.0 && !m_optTransBar.isNull()) {
+        const int bdx = m_optTransClosing ? qRound(96.0 * (1.0 - t)) : qRound(96.0 * t);
+        p.setOpacity(barOp);
+        p.drawImage(bdx, 0, m_optTransBar);
+    }
+    const qreal wheelOp = m_optTransClosing ? (1.0 - t) : t;
+    if (wheelOp > 0.0 && !m_optTransWheel.isNull()) {
+        const int wdx = m_optTransClosing ? qRound(-120.0 * t) : qRound(-120.0 * (1.0 - t));
+        p.setOpacity(wheelOp);
+        p.drawImage(wdx, 0, m_optTransWheel);
+    }
+    p.restore();
 }
 
 void PCamWindow::optTap(const QPoint &pt)

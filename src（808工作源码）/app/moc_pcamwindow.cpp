@@ -1,7 +1,7 @@
 /****************************************************************************
 ** Meta object code from reading C++ file 'pcamwindow.h'
 **
-** Created: Fri Dec 25 17:44:52 2026
+** Created: Fri Dec 25 17:56:16 2026
 **      by: The Qt Meta Object Compiler version 63 (Qt 4.8.1)
 **
 ** WARNING! All changes made in this file will be lost!
@@ -23,7 +23,7 @@ static const uint qt_meta_data_PCamWindow[] = {
        6,       // revision
        0,       // classname
        0,    0, // classinfo
-      64,   14, // methods
+      65,   14, // methods
        0,    0, // properties
        0,    0, // enums/sets
        0,    0, // constructors
@@ -79,22 +79,23 @@ static const uint qt_meta_data_PCamWindow[] = {
     1219,   11,   11,   11, 0x08,
     1234,   11,   11,   11, 0x08,
     1242,   11,   11,   11, 0x08,
-    1258,   11,   11,   11, 0x08,
-    1270,   11,   11,   11, 0x08,
-    1286,   11,   11,   11, 0x08,
-    1306,   11,   11,   11, 0x08,
-    1326,   11,   11,   11, 0x08,
-    1338,   11,   11,   11, 0x08,
+    1259,   11,   11,   11, 0x08,
+    1275,   11,   11,   11, 0x08,
+    1287,   11,   11,   11, 0x08,
+    1303,   11,   11,   11, 0x08,
+    1323,   11,   11,   11, 0x08,
+    1343,   11,   11,   11, 0x08,
     1355,   11,   11,   11, 0x08,
-    1371,   11,   11,   11, 0x08,
-    1390,   11,   11,   11, 0x08,
-    1403,   11,   11,   11, 0x08,
+    1372,   11,   11,   11, 0x08,
+    1388,   11,   11,   11, 0x08,
+    1407,   11,   11,   11, 0x08,
     1420,   11,   11,   11, 0x08,
-    1436,   11,   11,   11, 0x08,
-    1450,   11,   11,   11, 0x08,
-    1462,   11,   11,   11, 0x08,
-    1481,   11,   11,   11, 0x08,
-    1495,   11,   11,   11, 0x08,
+    1437,   11,   11,   11, 0x08,
+    1453,   11,   11,   11, 0x08,
+    1467,   11,   11,   11, 0x08,
+    1479,   11,   11,   11, 0x08,
+    1498,   11,   11,   11, 0x08,
+    1512,   11,   11,   11, 0x08,
 
        0        // eod
 };
@@ -133,7 +134,8 @@ static const char qt_meta_stringdata_PCamWindow[] = {
     "afterAfCapture()\0afFallbackStart()\0"
     "afNormalStart()\0mfSweepStep()\0"
     "mfSweepMeasure()\0onCancelTick()\0onKin()\0"
-    "onGalZoomAnim()\0onGalTick()\0onRailDecDone()\0"
+    "onOptTransTick()\0onGalZoomAnim()\0"
+    "onGalTick()\0onRailDecDone()\0"
     "finishGalleryOpen()\0refreshRailLatest()\0"
     "onLutMarq()\0onLutBuildTick()\0"
     "onLutWarmTick()\0flushPendingSave()\0"
@@ -196,23 +198,24 @@ void PCamWindow::qt_static_metacall(QObject *_o, QMetaObject::Call _c, int _id, 
         case 44: _t->mfSweepMeasure(); break;
         case 45: _t->onCancelTick(); break;
         case 46: _t->onKin(); break;
-        case 47: _t->onGalZoomAnim(); break;
-        case 48: _t->onGalTick(); break;
-        case 49: _t->onRailDecDone(); break;
-        case 50: _t->finishGalleryOpen(); break;
-        case 51: _t->refreshRailLatest(); break;
-        case 52: _t->onLutMarq(); break;
-        case 53: _t->onLutBuildTick(); break;
-        case 54: _t->onLutWarmTick(); break;
-        case 55: _t->flushPendingSave(); break;
-        case 56: _t->onZoomSend(); break;
-        case 57: _t->onAdjPaintTick(); break;
-        case 58: _t->onNrPaintTick(); break;
-        case 59: _t->enterDevNow(); break;
-        case 60: _t->grabVfNeg(); break;
-        case 61: _t->applyScreenBoost(); break;
-        case 62: _t->onBoostTick(); break;
-        case 63: _t->glxPollRows(); break;
+        case 47: _t->onOptTransTick(); break;
+        case 48: _t->onGalZoomAnim(); break;
+        case 49: _t->onGalTick(); break;
+        case 50: _t->onRailDecDone(); break;
+        case 51: _t->finishGalleryOpen(); break;
+        case 52: _t->refreshRailLatest(); break;
+        case 53: _t->onLutMarq(); break;
+        case 54: _t->onLutBuildTick(); break;
+        case 55: _t->onLutWarmTick(); break;
+        case 56: _t->flushPendingSave(); break;
+        case 57: _t->onZoomSend(); break;
+        case 58: _t->onAdjPaintTick(); break;
+        case 59: _t->onNrPaintTick(); break;
+        case 60: _t->enterDevNow(); break;
+        case 61: _t->grabVfNeg(); break;
+        case 62: _t->applyScreenBoost(); break;
+        case 63: _t->onBoostTick(); break;
+        case 64: _t->glxPollRows(); break;
         default: ;
         }
     }
@@ -250,9 +253,9 @@ int PCamWindow::qt_metacall(QMetaObject::Call _c, int _id, void **_a)
     if (_id < 0)
         return _id;
     if (_c == QMetaObject::InvokeMetaMethod) {
-        if (_id < 64)
+        if (_id < 65)
             qt_static_metacall(this, _c, _id, _a);
-        _id -= 64;
+        _id -= 65;
     }
     return _id;
 }

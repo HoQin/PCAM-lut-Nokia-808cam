@@ -99,6 +99,7 @@ private slots:
     void mfSweepMeasure();                                      // r44：手动焦点步进扫描（量锐度）
     void onCancelTick();                                        // 「全部不保留」读秒
     void onKin();                                               // 惯性滚动衰减
+    void onOptTransTick();                                     // 2026-12-25：选项页 400ms OutCubic 快照转场 tick
     void onGalZoomAnim();                                      // 2026-12-25：双击缩放动画
     void onGalTick();                                           // 素材库缩略图后台逐张解码
     void onRailDecDone();                                       // 2026-12-23：rail最新缩略图后台解码完成（不阻塞取景框返回）
@@ -447,6 +448,11 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     bool m_railDirty, m_barDirty;
     QTimer *m_anim, *m_countT, *m_tick, *m_msgT, *m_cancelT, *m_kinT, *m_galT, *m_boostT, *m_devFinalT;
     QString m_optBgKey;             // 选项页实时预览缓存签名(帧号+参数)
+    // 2026-12-25：保留现有界面/交互，仅加左栏选项页 400ms OutCubic 转场（预渲染快照补间）
+    QTimer *m_optTransT;
+    bool m_optTrans, m_optTransClosing, m_optTransPrepared;
+    qint64 m_optTransT0;
+    QImage m_optTransFromBg, m_optTransToBg, m_optTransWheel, m_optTransBar;
     QTimer *m_resumeT, *m_relockT;          // resumeVf / afRelock 单飞定时器（重复调度合并，防取景器多次重启）
     QTimer *m_fgCloseT;                     // 2026-12-23：短暂FG0宽限800ms，避免系统悬浮按钮/焦点抖动反复关开相机
 QTimer *m_afRetargetT;                   // v83：AF抢占后的排空等待单飞定时器（重排会取消旧等待，防旧singleShot提前消费新pending）
@@ -472,6 +478,16 @@ QTimer *m_afRetargetT;                   // v83：AF抢占后的排空等待单�
     int optScrollMax() const;      // r87：选项页滚动上限统一（尺寸页两列 / 普通页一致）
     int optAppliedIndex() const;   // 当前已实际下发的选项索引（松手回原档不重设 ISO/AF）
     void startOptWheelSnap();       // 中心线滚轮：松手后吸附到中心选项并应用
+    // 2026-12-25：选项页转场（不改交互/布局；快照层补间）
+    void ensureOptBgSnapshot();
+    void captureMainTransitionLayers(QImage &bg, QImage &bar);
+    void captureOptionTransitionLayers(QImage &bg, QImage &wheel);
+    QImage renderOptionWheelOverlay();
+    void startOptOpenTransition(const QImage &fromBg, const QImage &fromBar);
+    void prepareOptCloseTransition();
+    void startPreparedOptCloseTransition();
+    void finishOptTransition();
+    void drawOptTransition(QPainter &p);
     bool camLive() const;
     void closeEngines();
     void closeGallery();            // 释放素材库列表/缓存/在途已完成解码线程

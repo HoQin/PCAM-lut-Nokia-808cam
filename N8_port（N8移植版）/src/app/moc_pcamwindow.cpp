@@ -1,7 +1,7 @@
 /****************************************************************************
 ** Meta object code from reading C++ file 'pcamwindow.h'
 **
-** Created: Fri Dec 25 17:45:24 2026
+** Created: Fri Dec 25 17:58:32 2026
 **      by: The Qt Meta Object Compiler version 62 (Qt 4.7.4)
 **
 ** WARNING! All changes made in this file will be lost!
@@ -23,7 +23,7 @@ static const uint qt_meta_data_PCamWindow[] = {
        5,       // revision
        0,       // classname
        0,    0, // classinfo
-      65,   14, // methods
+      66,   14, // methods
        0,    0, // properties
        0,    0, // enums/sets
        0,    0, // constructors
@@ -80,22 +80,23 @@ static const uint qt_meta_data_PCamWindow[] = {
     1245,   11,   11,   11, 0x08,
     1260,   11,   11,   11, 0x08,
     1268,   11,   11,   11, 0x08,
-    1284,   11,   11,   11, 0x08,
-    1296,   11,   11,   11, 0x08,
-    1312,   11,   11,   11, 0x08,
-    1332,   11,   11,   11, 0x08,
-    1352,   11,   11,   11, 0x08,
-    1364,   11,   11,   11, 0x08,
+    1285,   11,   11,   11, 0x08,
+    1301,   11,   11,   11, 0x08,
+    1313,   11,   11,   11, 0x08,
+    1329,   11,   11,   11, 0x08,
+    1349,   11,   11,   11, 0x08,
+    1369,   11,   11,   11, 0x08,
     1381,   11,   11,   11, 0x08,
-    1397,   11,   11,   11, 0x08,
-    1416,   11,   11,   11, 0x08,
-    1429,   11,   11,   11, 0x08,
+    1398,   11,   11,   11, 0x08,
+    1414,   11,   11,   11, 0x08,
+    1433,   11,   11,   11, 0x08,
     1446,   11,   11,   11, 0x08,
-    1462,   11,   11,   11, 0x08,
-    1476,   11,   11,   11, 0x08,
-    1488,   11,   11,   11, 0x08,
-    1507,   11,   11,   11, 0x08,
-    1521,   11,   11,   11, 0x08,
+    1463,   11,   11,   11, 0x08,
+    1479,   11,   11,   11, 0x08,
+    1493,   11,   11,   11, 0x08,
+    1505,   11,   11,   11, 0x08,
+    1524,   11,   11,   11, 0x08,
+    1538,   11,   11,   11, 0x08,
 
        0        // eod
 };
@@ -135,7 +136,8 @@ static const char qt_meta_stringdata_PCamWindow[] = {
     "afterAfCapture()\0afFallbackStart()\0"
     "afNormalStart()\0mfSweepStep()\0"
     "mfSweepMeasure()\0onCancelTick()\0onKin()\0"
-    "onGalZoomAnim()\0onGalTick()\0onRailDecDone()\0"
+    "onOptTransTick()\0onGalZoomAnim()\0"
+    "onGalTick()\0onRailDecDone()\0"
     "finishGalleryOpen()\0refreshRailLatest()\0"
     "onLutMarq()\0onLutBuildTick()\0"
     "onLutWarmTick()\0flushPendingSave()\0"
@@ -222,26 +224,27 @@ int PCamWindow::qt_metacall(QMetaObject::Call _c, int _id, void **_a)
         case 45: mfSweepMeasure(); break;
         case 46: onCancelTick(); break;
         case 47: onKin(); break;
-        case 48: onGalZoomAnim(); break;
-        case 49: onGalTick(); break;
-        case 50: onRailDecDone(); break;
-        case 51: finishGalleryOpen(); break;
-        case 52: refreshRailLatest(); break;
-        case 53: onLutMarq(); break;
-        case 54: onLutBuildTick(); break;
-        case 55: onLutWarmTick(); break;
-        case 56: flushPendingSave(); break;
-        case 57: onZoomSend(); break;
-        case 58: onAdjPaintTick(); break;
-        case 59: onNrPaintTick(); break;
-        case 60: enterDevNow(); break;
-        case 61: grabVfNeg(); break;
-        case 62: applyScreenBoost(); break;
-        case 63: onBoostTick(); break;
-        case 64: glxPollRows(); break;
+        case 48: onOptTransTick(); break;
+        case 49: onGalZoomAnim(); break;
+        case 50: onGalTick(); break;
+        case 51: onRailDecDone(); break;
+        case 52: finishGalleryOpen(); break;
+        case 53: refreshRailLatest(); break;
+        case 54: onLutMarq(); break;
+        case 55: onLutBuildTick(); break;
+        case 56: onLutWarmTick(); break;
+        case 57: flushPendingSave(); break;
+        case 58: onZoomSend(); break;
+        case 59: onAdjPaintTick(); break;
+        case 60: onNrPaintTick(); break;
+        case 61: enterDevNow(); break;
+        case 62: grabVfNeg(); break;
+        case 63: applyScreenBoost(); break;
+        case 64: onBoostTick(); break;
+        case 65: glxPollRows(); break;
         default: ;
         }
-        _id -= 65;
+        _id -= 66;
     }
     return _id;
 }
