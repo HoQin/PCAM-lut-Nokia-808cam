@@ -1,0 +1,17 @@
+# Local build outputs (do not commit)
+*.o
+*.exe
+*.mif
+*.rsc
+*.rsg
+*.rpp
+*.sym
+Makefile
+objects.*
+unsigned.sis
+Pcam
+Pcam.loc
+Pcam_installer.pkg
+Pcam_stub.pkg
+Pcam_template.pkg
+app_zh.pkg

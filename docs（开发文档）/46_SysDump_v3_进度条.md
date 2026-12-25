@@ -1,0 +1,11 @@
+# SysDump v3：进度条 + 完整性状态
+- 用户反馈“不知道有没有导完整，又没个进度条”。
+- SysDump v3 UI 增加 QProgressBar：
+  - 复制阶段：0..todo数（当前项/总项）
+  - 全盘扫描：busy 指示 + 状态文字每200条更新 `已发现 N 条`
+  - 完成：显示 `全盘清单 N 条（完整，未截断）` 或 `达到60000上限，可能未完整`
+  - m_bar值设为listed，格式 v/m。
+- 修复了 v2 sysdumpwindow.cpp 被ASCII写坏的中文显示（现在UTF-8完整）。
+- 保留 v2 覆写修复：对已存在只读目标先 setPermissions(ReadOwner|WriteOwner) 再remove； todo中 MediaGallery2→glx.exe。
+- 进度期间调用 QApplication::processEvents()，界面能更新。仍不保证手动导出耗时（约15k扫描，可能几秒）。
+- 新包：Pcam_SysDump.sis **14,604 B** `8053039835F27D2B5A035B5CE553436B65003054C03109194A39A2358A8E4629`

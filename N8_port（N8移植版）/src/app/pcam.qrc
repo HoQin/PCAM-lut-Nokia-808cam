@@ -1,0 +1,31 @@
+﻿<RCC>
+  <qresource prefix="/">
+    <file alias="car.jpg">icons/preview_car.jpg</file>
+    <file alias="set_icon.png">icons/set_icon.png</file>
+    <file alias="gallery_icon.png">icons/gallery_icon.png</file>
+<file alias="gallery_latest_frame.png">icons/gallery_latest_frame.png</file>
+<file alias="gallery_latest_mask.png">icons/gallery_latest_mask.png</file>
+<file alias="gallery_latest_empty.png">icons/gallery_latest_empty.png</file>
+    <file alias="shutter_icon.png">icons/shutter_icon.png</file>
+    <file alias="back_icon.png">icons/back_icon.png</file>
+    <file alias="ok_icon.png">icons/ok_icon.png</file>
+    <file alias="cancel_icon.png">icons/cancel_icon.png</file>
+    <file alias="pin_gray.png">icons/pin_gray.png</file>
+    <file alias="pin_gold.png">icons/pin_gold.png</file>
+    <file alias="pin_dark.png">icons/pin_dark.png</file>
+    <file alias="btn_off.png">icons/btn_off.png</file>
+    <file alias="btn_on.png">icons/btn_on.png</file>
+    <file alias="btn_q.png">icons/btn_q.png</file>
+    <file alias="btn_adj.png">icons/btn_adj.png</file>
+    <file alias="camera_state.png">icons/camera_state.png</file>
+    <file alias="btn6_off.png">icons/btn6_off.png</file>
+    <file alias="btn6_on.png">icons/btn6_on.png</file>
+    <file alias="focus.wav">icons/focus.wav</file>
+    <file alias="arrow_left_gray.png">icons/arrow_left_gray.png</file>
+    <file alias="arrow_right_gray.png">icons/arrow_right_gray.png</file>
+    <file alias="gallery_frame.png">icons/gallery_frame.png</file>
+  </qresource>
+</RCC>
+
+
+
