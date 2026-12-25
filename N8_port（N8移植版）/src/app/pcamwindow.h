@@ -7,6 +7,7 @@
 #include <QPoint>
 #include <QRect>
 #include <QString>
+#include <QByteArray>
 #include <QStringList>
 #include <QHash>
 #include <QSet>
@@ -353,6 +354,7 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     int m_galDecIdx;                // 后台解码进度索引
     QImage m_prevBuf;               // 二级页预览增益缓冲（复用避免频繁分配）
     QImage m_optBg;                 // 选项页滚动/吸附时的已合成背景缓存（拖动只贴缓存，消除重算卡顿）
+    QByteArray m_histBins;          // 2026-12-25：EV 页直方图（128 列，每列 0..64 像素高；原生 128×72 布局）
     // 全屏大图后台解码（消除点击素材库的 2-3 拍延迟）
     GalDec *m_galDec;
     GalDec *m_thumbDec;             // 缩略图后台解码（一次一张，GUI 永不阻塞）

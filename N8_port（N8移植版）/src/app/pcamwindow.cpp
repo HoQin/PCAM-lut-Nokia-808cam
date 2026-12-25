@@ -2939,6 +2939,7 @@ void PCamWindow::onCamState(int st)
     }
     else if (st == CamEngine::Ready || st == CamEngine::Failed) { m_openPending = false; m_reopenAfterSizeChange = false; m_zoomInFlight = false; m_zoomSentZoom = -1; }
     if (st == CamEngine::Opening) { m_scaledFrame = -1; m_vfDisp = QImage(); m_frameSnap = QImage(); m_framesSnap = 0; m_lutLiveKey.clear(); m_zoomInFlight = false; m_zoomSentZoom = -1; }   // r115 + v71/v74：新一代相机，旧取景帧/缩放缓存/变焦在飞状态全部作废
+    if (st != CamEngine::Ready) m_histBins.clear();   // 2026-12-25：非 Ready 不保留过期的 EV 直方图
     if (st == CamEngine::Ready) {
         m_barDirty = true;   // r122-N8：按真实能力重排左栏（ND/对焦按需隐藏）
         if (((unsigned)m_adjMaskSnap & 7) != 7) { m_sat = m_contrast = m_bright = 0; m_adjOpen = false; camSend(m_cam, CamEngine::CmdSetImageAdjust, 0, 0, 0); }   // r122-N8：不支持调整 → 运行值归零并撤销可能已下发的旧值
@@ -4222,6 +4223,7 @@ void PCamWindow::openSurface(Surface s)
         m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; m_afShotPending = false; m_afRetargetPending = false;   // v47
     }
     if (s != SMain) { m_zoomUi = false; m_zoomSwPending = false; m_zoomSwApp = false; }   // r72：离开主界面 → 变焦模块状态复位
+    if (m_surf == SOpt && s != SOpt) m_histBins.clear();   // 离开选项页（含离开 EV 页）清直方图
     m_surf = s;
     if (wasLut && s != SLut) { m_lutWorker->clearPickBaseCache(); }   // 2026-12-23：离开LUT页释放择图全尺寸源图缓存（~48MB）
     if (wasLut && s != SLut && s != SGallery && m_lutPrevValid && !m_lutPickSaving && !m_lutPickSnapValid) {
@@ -6002,6 +6004,56 @@ void PCamWindow::onAnim(){
 }
 
 
+// 2026-12-25：原生 808 EV 页直方图移植（Histogram.qml：128×72 = 128×64 的 1px 竖线 + 底部 6px 黑→白标尺）。
+// N8 选项页按此前定稿保持灰底、暂停取景器；直方图取进入页面时最后一帧并按当前 EV/WB 软件增益重算，
+// 因此调 EV 时直方图会跟着变，但不是实时取景直方图。808 为实时版（见 paintEvent SOpt）。
+static QByteArray lumHistogram128(const QImage &img, const QRect &area)
+{
+    QByteArray out(128, 0);
+    if (img.isNull()) return out;
+    const QRect a = area.intersected(img.rect());
+    if (a.isEmpty()) return out;
+    int h[256] = {0};
+    const int step = qMax(1, qMin(a.width(), a.height()) / 120);
+    for (int y = a.top() + step / 2; y <= a.bottom(); y += step) {
+        for (int x = a.left() + step / 2; x <= a.right(); x += step) {
+            const QRgb c = img.pixel(x, y);
+            const int v = (qRed(c) * 77 + qGreen(c) * 150 + qBlue(c) * 29) >> 8;
+            ++h[v & 255];
+        }
+    }
+    int bins[128] = {0};
+    int mx = 0;
+    for (int i = 0; i < 128; i++) { bins[i] = h[i * 2] + h[i * 2 + 1]; if (bins[i] > mx) mx = bins[i]; }
+    if (mx <= 0) return out;
+    for (int i = 0; i < 128; i++) {
+        int len = bins[i] * 64 / mx;
+        if (bins[i] > 0 && len < 1) len = 1;
+        out[i] = (char)qBound(0, len, 64);
+    }
+    return out;
+}
+
+static void drawEvHistogram(QPainter &p, const QByteArray &bins)
+{
+    if (bins.size() != 128) return;
+    const int hx = 640 - 128 - 10;
+    const int hy = 360 - 72 - 8;
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, false);
+    p.setPen(Qt::NoPen);
+    const QColor bar(246, 246, 246, 230);
+    for (int i = 0; i < 128; i++) {
+        const int len = qBound(0, (int)(unsigned char)bins.at(i), 64);
+        if (len > 0) p.fillRect(QRect(hx + i, hy + 64 - len, 1, len), bar);
+    }
+    QLinearGradient g(hx, 0, hx + 128, 0);
+    g.setColorAt(0.0, QColor(0, 0, 0));
+    g.setColorAt(1.0, QColor(255, 255, 255));
+    p.fillRect(QRect(hx, hy + 66, 128, 6), g);
+    p.restore();
+}
+
 // ================================================================ drawing
 void PCamWindow::paintEvent(QPaintEvent *ev)
 {
@@ -6114,6 +6166,16 @@ QString PCamWindow::lutLiveKeyFor(bool cover, const QSize &target, int g16) cons
         .arg(m_lutPath).arg(QString::number((qulonglong)(quintptr)m_lut.dataKey()))
         .arg(target.width()).arg(target.height());
 }
+
+#ifdef PCAM_TARGET_N8
+static QByteArray histBinsFromPreviewFrame(const QImage &frame, int ev, int wb)
+{
+    if (frame.isNull()) return QByteArray();
+    QImage img = frame;
+    applyPreviewGains(img, ev, wb, 65536);
+    return lumHistogram128(img, img.rect());
+}
+#endif
 
 QRect PCamWindow::drawLiveFrame(QPainter &p, bool cover, bool skipLut, bool forceLut)
 {
@@ -8254,6 +8316,7 @@ void PCamWindow::openOpt(int kind)
     m_countT->stop(); m_count = 0;                  // r85：选项页不经 openSurface → 也要取消延时倒计时（否则到点会在选项页里偷拍）
     m_zoomUi = false; m_zoomSwPending = false; m_zoomSwApp = false; m_zoomT->stop();   // r85：变焦手势状态复位
     m_adjOpen = false;                              // 打开二级页：收起画面调节面板
+    m_histBins.clear();                             // 2026-12-25：EV 直方图仅属于本次 EV 页
     m_optKind = kind;
     m_optLabels.clear();
     m_optVals.clear();
@@ -8340,6 +8403,7 @@ void PCamWindow::openOpt(int kind)
 #ifdef PCAM_TARGET_N8
     m_resumeT->stop();                   // r123-N8：取消可能残留的 50ms resumeVf
     camSend(m_cam, CamEngine::CmdSetVfPaused, true);            // 用户明确：N8 选项页保持灰色，不恢复实时预览
+    if (kind == 1) m_histBins = histBinsFromPreviewFrame(m_frameSnap, m_ev, m_wb);   // 2026-12-25：EV 直方图（灰底静态页，用最后一帧+当前EV/WB增益）
 #endif
     update();   // r55：同上，进选项页不再重建 bar/rail
 }
@@ -8530,6 +8594,7 @@ void PCamWindow::drawOpt(QPainter &p)
         }
     }
     p.restore();
+    if (m_optKind == 1) drawEvHistogram(p, m_histBins);   // 2026-12-25：EV 页右下角原生样式直方图（空数据不画）
     // （辅助对焦开关已移入「设置」页）
 }
 
@@ -8670,7 +8735,11 @@ void PCamWindow::optTap(const QPoint &pt)
             bool kickVf = false, kickFocus = false;                     // ISO restart / AF after focus-mode change
             switch (m_optKind) {
             case 0: m_flash = v; camSend(m_cam, CamEngine::CmdSetFlash, v); break;
-            case 1: m_ev = v; camSend(m_cam, CamEngine::CmdSetEv, v); break;                   // 曝光：软件增益实时预览
+            case 1: m_ev = v; camSend(m_cam, CamEngine::CmdSetEv, v);
+#ifdef PCAM_TARGET_N8
+                    if (m_optKind == 1) m_histBins = histBinsFromPreviewFrame(m_frameSnap, m_ev, m_wb);   // 灰底 EV 页：按新 EV 增益重算静态直方图
+#endif
+                    break;                   // 曝光：软件增益实时预览
             case 2: m_wb = v; camSend(m_cam, CamEngine::CmdSetWb, v); break;                   // 白平衡：软件增益实时预览
             case 3: m_iso = v; camSend(m_cam, CamEngine::CmdSetIso, v); m_isoSimActive = true; m_isoClock.restart(); break;  // ISO：软件瞬时预览；不再每次换档 pause VF 600ms
             case 4: m_nd = v; if (m_ndAvailSnap != 0 && m_camState == CamEngine::Ready) { static const int nm[3] = { 0x01, 0x02, 0x20 }; camSend(m_cam, CamEngine::CmdNdSet, nm[v]); } break;

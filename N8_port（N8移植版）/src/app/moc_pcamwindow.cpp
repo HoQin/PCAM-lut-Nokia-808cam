@@ -1,7 +1,7 @@
 /****************************************************************************
 ** Meta object code from reading C++ file 'pcamwindow.h'
 **
-** Created: Fri Dec 25 16:34:47 2026
+** Created: Fri Dec 25 17:45:24 2026
 **      by: The Qt Meta Object Compiler version 62 (Qt 4.7.4)
 **
 ** WARNING! All changes made in this file will be lost!

@@ -2901,6 +2901,7 @@ void PCamWindow::onCamState(int st)
     }
     else if (st == CamEngine::Ready || st == CamEngine::Failed) { m_openPending = false; m_reopenAfterSizeChange = false; m_zoomInFlight = false; m_zoomSentZoom = -1; }
     if (st == CamEngine::Opening) { m_scaledFrame = -1; m_vfDisp = QImage(); m_frameSnap = QImage(); m_framesSnap = 0; m_lutLiveKey.clear(); m_zoomInFlight = false; m_zoomSentZoom = -1; }   // r115 + v71/v74：新一代相机，旧取景帧/缩放缓存/变焦在飞状态全部作废
+    if (st != CamEngine::Ready) m_histBins.clear();   // 2026-12-25：非 Ready 不保留过期的 EV 直方图
     if (st == CamEngine::Ready) {
         if (m_fg) captureKeys(true);   // v90：后台Ready也保留参数/ND/尺寸校正；只有键捕获要等回前台
         m_postLossRecovery = false;   // 相机已恢复 Ready → 本次 onLost 自愈窗口结束
@@ -4180,6 +4181,7 @@ void PCamWindow::openSurface(Surface s)
         m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; m_afShotPending = false; m_afRetargetPending = false;   // v47
     }
     if (s != SMain) { m_zoomUi = false; m_zoomSwPending = false; m_zoomSwApp = false; }   // r72：离开主界面 → 变焦模块状态复位
+    if (m_surf == SOpt && s != SOpt) m_histBins.clear();   // 离开选项页（含离开 EV 页）清直方图
     m_surf = s;
     if (wasLut && s != SLut) { m_lutWorker->clearPickBaseCache(); }   // 2026-12-23：离开LUT页释放择图全尺寸源图缓存（~48MB）
     if (wasLut && s != SLut && s != SGallery && m_lutPrevValid && !m_lutPickSaving && !m_lutPickSnapValid) {
@@ -5917,6 +5919,56 @@ void PCamWindow::onAnim(){
 }
 
 
+// 2026-12-25：原生 808 EV 页直方图移植（Histogram.qml：128×72 = 128×64 的 1px 竖线 + 底部 6px 黑→白标尺）。
+// 原生只在创意模式的 EV 控件打开时显示；Pcam 的 EV 页是整屏大字滚轮，放在右下角避免遮挡滚轮。
+// 数据：取当前展示的预览帧（已含 EV/WB/ISO 软件增益），Rec.601 亮度 256 档按相邻两档并成 128 根。
+static QByteArray lumHistogram128(const QImage &img, const QRect &area)
+{
+    QByteArray out(128, 0);
+    if (img.isNull()) return out;
+    const QRect a = area.intersected(img.rect());
+    if (a.isEmpty()) return out;
+    int h[256] = {0};
+    const int step = qMax(1, qMin(a.width(), a.height()) / 120);   // 约120行采样，808上开销很小
+    for (int y = a.top() + step / 2; y <= a.bottom(); y += step) {
+        for (int x = a.left() + step / 2; x <= a.right(); x += step) {
+            const QRgb c = img.pixel(x, y);
+            const int v = (qRed(c) * 77 + qGreen(c) * 150 + qBlue(c) * 29) >> 8;
+            ++h[v & 255];
+        }
+    }
+    int bins[128] = {0};
+    int mx = 0;
+    for (int i = 0; i < 128; i++) { bins[i] = h[i * 2] + h[i * 2 + 1]; if (bins[i] > mx) mx = bins[i]; }
+    if (mx <= 0) return out;
+    for (int i = 0; i < 128; i++) {
+        int len = bins[i] * 64 / mx;
+        if (bins[i] > 0 && len < 1) len = 1;
+        out[i] = (char)qBound(0, len, 64);
+    }
+    return out;
+}
+
+static void drawEvHistogram(QPainter &p, const QByteArray &bins)
+{
+    if (bins.size() != 128) return;
+    const int hx = 640 - 128 - 10;      // 502：右下，128×72 原尺寸
+    const int hy = 360 - 72 - 8;        // 280
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, false);
+    p.setPen(Qt::NoPen);
+    const QColor bar(246, 246, 246, 230);
+    for (int i = 0; i < 128; i++) {
+        const int len = qBound(0, (int)(unsigned char)bins.at(i), 64);
+        if (len > 0) p.fillRect(QRect(hx + i, hy + 64 - len, 1, len), bar);
+    }
+    QLinearGradient g(hx, 0, hx + 128, 0);
+    g.setColorAt(0.0, QColor(0, 0, 0));
+    g.setColorAt(1.0, QColor(255, 255, 255));
+    p.fillRect(QRect(hx, hy + 66, 128, 6), g);
+    p.restore();
+}
+
 // ================================================================ drawing
 void PCamWindow::paintEvent(QPaintEvent *ev)
 {
@@ -5944,7 +5996,9 @@ void PCamWindow::paintEvent(QPaintEvent *ev)
         if (m_optBg.size() != QSize(640, 360) || m_optBgDirty || m_optBgKey != optKey) {
             m_optBg = QImage(640, 360, QImage::Format_RGB32);
             m_optBg.fill(QRgb(0x181818));
-            if (optLive) { QPainter bp(&m_optBg); drawLiveFrame(bp, false, true); }   // 按图片实际宽高比contain显示（4:3居中480x360/16:9满宽），两侧为纯深色底，绝不留取景框/右栏控件
+            QRect optImg;
+            if (optLive) { QPainter bp(&m_optBg); optImg = drawLiveFrame(bp, false, true); }   // 按图片实际宽高比contain显示（4:3居中480x360/16:9满宽），两侧为纯深色底，绝不留取景框/右栏控件
+            if (m_optKind == 1) m_histBins = optImg.isNull() ? QByteArray() : lumHistogram128(m_optBg, optImg);   // EV 页实时直方图（只统计可见画面，不含两侧深色底）
             m_optBgKey = optKey; m_optBgDirty = false;
         }
         p.drawImage(0, 0, m_optBg);
@@ -8178,6 +8232,7 @@ void PCamWindow::openOpt(int kind)
     m_countT->stop(); m_count = 0;                  // r85：选项页不经 openSurface → 也要取消延时倒计时（否则到点会在选项页里偷拍）
     m_zoomUi = false; m_zoomSwPending = false; m_zoomSwApp = false; m_zoomT->stop();   // r85：变焦手势状态复位
     m_adjOpen = false;                              // 打开二级页：收起画面调节面板
+    m_histBins.clear();                             // 2026-12-25：EV 直方图仅属于本次 EV 页，离开/重开立即清旧数据
     m_optKind = kind;
     m_optLabels.clear();
     m_optVals.clear();
@@ -8448,6 +8503,7 @@ void PCamWindow::drawOpt(QPainter &p)
         }
     }
     p.restore();
+    if (m_optKind == 1) drawEvHistogram(p, m_histBins);   // 2026-12-25：EV 页右下角原生样式直方图（空数据不画）
     // （辅助对焦开关已移入「设置」页）
 }
 

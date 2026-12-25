@@ -1,4 +1,4 @@
-﻿﻿﻿# 92：冲洗页NR双击切换实际生效档（0档↔调整档）与 LUT库双击切换
+﻿﻿﻿﻿# 92：冲洗页NR双击切换实际生效档（0档↔调整档）与 LUT库双击切换
 
 日期：2026-12-23（07:15 实际档位切换；07:30 按真机日志修复双击容错/首屏耗时；07:32 含素材库双击；07:39 日志后回撤LUT库阈值并修复原片视图/确认慢，07:48重编；08:17按用户指定改为全尺寸LUT底图缓存+最新NR即时续跑，08:25重编；08:36日志后做调NR锁屏排查，08:43滑块上移试验；用户确认未碰实体键后08:46回退上移、保留诊断重编；08:52日志后09:03修预览失效/0档确认卡顿；09:06加失焦屏幕/自动锁/BOOST节拍探针；09:12日志复查未复现黑屏，四滑块数字改墨迹包围盒居中，09:19重编；09:31新增素材库缩略图持久缓存/离页停止/删除同步，及选LUT立即全尺寸预执行/改选取消清理/确认原子落盘；10:06全面审查修复P1确认等待死锁/P2拍摄与LUT预执行抢WORKER等；10:13继续修残余：内存缩略图STAMP/磁盘配额清扫/P1后台确认自动恢复；明确LUT多份成片_LUT2…不覆盖）。用户最初要求“冲洗页质感调节后可双击归零、再双击恢复调整；不重新读条、无缝；LUT库效果/原片同理”，随后明确纠正语义：
 - 双击切到0档后按**无参数/未调节**处理；点确定/保存应按0档执行；
@@ -66,10 +66,10 @@
 
 | 稳定包 | 字节 | SHA-256 |
 |---|---:|---|
-| 808 内置LUT `PCAM_V1.22-808-内置LUT版.SIS` | 14,627,580 | `CBE5EE41434199D43DACCE6663A26FA0FD3A1E784FB39CE66D8DABFED798B798` |
-| 808 无内置 `PCAM_V1.22-808-无内置.SIS` | 957,220 | `F4CC1304211CDF8F403F500650FE117FE1D3D983A0919F6DA2317F99ADBBA2EB` |
-| N8 内置LUT `PCAM_R125-N8-内置LUT版.SIS` | 14,619,128 | `B42BDE968DB400B890BCC0D127A3347752D0384A178059DAC25A3ADD9096EFF4` |
-| N8 无内置 `PCAM_R125-N8-无内置版.SIS` | 948,764 | `32BE8BD192FE5AD523958069D939CA0E4A36DF3D41D0A16BC4A4FF045B5AFE7E` |
+| 808 内置LUT `PCAM_V1.22-808-内置LUT版.SIS` | 14,627,580 | `2C1CBDBE1950046EAA239B3D0C5563D652941DDFFB114F2F4F178C407EC035D1` |
+| 808 无内置 `PCAM_V1.22-808-无内置.SIS` | 957,220 | `7F6555B40CF946378A68CD24F43B61F98366F195F46AAF09FE4C943E0B3FC46E` |
+| N8 内置LUT `PCAM_R125-N8-内置LUT版.SIS` | 14,619,128 | `FFBAE69A5D4457B07919A49424E590E78626BF521A3E857825F69C2BB9046A42` |
+| N8 无内置 `PCAM_R125-N8-无内置版.SIS` | 948,764 | `BECD10852DDE3A8FA6B53AC59FF9C337EB6D300F5C79C1E363F134ED6CB72DC6` |
 
 - 上一稳定四包（纯画面显示对比版，语义已被本版纠正）备份 `ROLLBACK（回滚备份）\上一稳定版_20261223_纯画面对比版_实际档位切换前\`：808内置 `CC69D1BF…`（14,405,628）、808无内置 `2AC3A85F…`（735,264）、N8内置 `307D9F26…`（14,403,560）、N8无内置 `F87F05A6…`（733,196）。
 - 四变体全量编译通过；`D:\APP`输出与稳定包哈希一致；正常源码快照同步（两树 `PCAMWINDOW.CPP/.H`、MOC；808另含RSS；N8快照仅多VISION-BOLD.TTF保留）。
@@ -913,4 +913,12 @@
 - 用户反馈取景页顶部“尺寸画质”文字偏下，要求保持靠左、只修纵向；对比 LUT 入口按钮：两者同一 topFont（fnt(13,true)）、同 y=1 / 高 26、同一 txtInkLeftVCenteredFont 墨迹纵向居中。
 - 最终仅将右侧“尺寸画质”文字绘制矩形改为 `r2.translated(0, -1).adjusted(10, 0, -18, 0)`，保持左对齐（10px 左边距）；上移 1px 修正真机观感偏低。LUT 左按钮与两个箭头位置不变。
 - 上一轮误改的横向居中（txtInkCenteredFont）已回退；未改点击区、缓存签名及逻辑。
-- 2026-12-25 最终四包：808 内置 14,627,548 `CBE5EE41434199D43DACCE6663A26FA0FD3A1E784FB39CE66D8DABFED798B798`；808 无内置 957,184 `F4CC1304211CDF8F403F500650FE117FE1D3D983A0919F6DA2317F99ADBBA2EB`；N8 内置 14,618,916 `B42BDE968DB400B890BCC0D127A3347752D0384A178059DAC25A3ADD9096EFF4`；N8 无内置 948,552 `32BE8BD192FE5AD523958069D939CA0E4A36DF3D41D0A16BC4A4FF045B5AFE7E`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
+- 2026-12-25 最终四包：808 内置 14,627,548 `2C1CBDBE1950046EAA239B3D0C5563D652941DDFFB114F2F4F178C407EC035D1`；808 无内置 957,184 `7F6555B40CF946378A68CD24F43B61F98366F195F46AAF09FE4C943E0B3FC46E`；N8 内置 14,618,916 `FFBAE69A5D4457B07919A49424E590E78626BF521A3E857825F69C2BB9046A42`；N8 无内置 948,552 `BECD10852DDE3A8FA6B53AC59FF9C337EB6D300F5C79C1E363F134ED6CB72DC6`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
+
+## 三·七十五、2026-12-25 取景 EV 页移植原生直方图（808 实时；N8 灰底静态）
+
+- **逆向依据**：`cameraapp.uncompressed.exe` 内嵌 QML 原文 `Histogram.qml`（128×72：上方 128×64 的 1px 白竖线柱图，底部 6px 黑→白渐变标尺）；`stillViewfinder.qml` 仅在创意模式激活 `exposureControl` 时 `cameraControl.startHistogram(); stillHistogramLoader.visible = true;`，tumbler 关闭时 `stopHistogram(); visible = false;`。原生截图 `scr000100.jpg` 对照直方图位于画面底部居中。Pcam 的 EV 页是整屏大字滚轮，故保持 128×72 原尺寸放右下角（x=502,y=280，8px 边距），不挡滚轮文字。
+- **808 实时**：`paintEvent` 重建 `m_optBg` 后，取 `drawLiveFrame(bp,false,true)` 返回的可见画面矩形（4:3 居中 480×360 / 16:9 640×360，不含两侧深色底），按 Rec.601 亮度统计 256 档并相邻两档合成 128 根，按峰值归一到最高 64px；`m_histBins` 随新取景帧及 EV/WB/ISO 预览增益刷新；离开 EV 页或非 Ready 清空，无帧不画。
+- **N8 折中**：按此前要求 N8 选项页保持灰底/暂停取景器，因此 N8 的 EV 直方图取进入页面时最后一帧，用 `applyPreviewGains` 按当前 EV/WB 增益重算静态图；选 EV 后重算。它不是实时取景直方图。
+- **实现方式**：未调用 ECamHistogram / CustomInterface（原生走 `cameraControl.startHistogram()`）；Pcam 直接由预览帧统计，无新增权限或库。相关符号：`lumHistogram128`、`drawEvHistogram`、`PCamWindow::m_histBins`、`histBinsFromPreviewFrame`（仅 N8）。
+- **2026-12-25 直方图版四包**：808 内置 14,629,276 `2C1CBDBE1950046EAA239B3D0C5563D652941DDFFB114F2F4F178C407EC035D1`；808 无内置 958,912 `7F6555B40CF946378A68CD24F43B61F98366F195F46AAF09FE4C943E0B3FC46E`；N8 内置 14,620,788 `FFBAE69A5D4457B07919A49424E590E78626BF521A3E857825F69C2BB9046A42`；N8 无内置 950,424 `BECD10852DDE3A8FA6B53AC59FF9C337EB6D300F5C79C1E363F134ED6CB72DC6`。verify_handoff.py ALL PASS / final_audit2 exit 0。**未真机复测**。
