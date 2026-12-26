@@ -66,8 +66,8 @@
 
 | 稳定包 | 字节 | SHA-256 |
 |---|---:|---|
-| 808 内置LUT `PCAM_V1.22-808-内置LUT版.SIS` | 14,633,408 | `4B165D45B66F9EC4EDEDDC371E514C0525AA628D13A440493329850B7131448C` |
-| 808 无内置 `PCAM_V1.22-808-无内置.SIS` | 963,048 | `576DCB8D2A827334DD624490E1CABD502CBCFC8C8B86F2F6471E8101DA689F2C` |
+| 808 内置LUT `PCAM_V1.22-808-内置LUT版.SIS` | 14,633,948 | `AD21DA03E1CA9C5E34B38A4BC519D8BDF28F36EA0899C6862578A4D92489B099` |
+| 808 无内置 `PCAM_V1.22-808-无内置.SIS` | 963,584 | `B9A98DC4390CB91CCA6C6E24B8CD5213BB5204E36174896C19E444FA69AFBAEC` |
 | N8 内置LUT `PCAM_R125-N8-内置LUT版.SIS` | 14,556,488 | `0B106893A07D1B915444F7B3664D7E92C49B6B8872156A451828595D5AB9B613` |
 | N8 无内置 `PCAM_R125-N8-无内置版.SIS` | 886,124 | `87F9CB6D2F93DDC91BF226D21F1E2153AAACD14833129333E354F6F38ECE3B16` |
 
@@ -958,3 +958,9 @@
 - **取景叠加层（N8）**：主界面每帧原先把 `m_bar`(150×360) 与 `m_rail`(160×360) 两张 `ARGB32_Premultiplied` 透明层整幅 `SourceOver`；`buildBar`/`buildRail` 结束时 `p.end()` 扫描 alpha!=0 包围盒，paint 只 `drawImage(targetBox, img, sourceBox)` 混合非透明子矩形；扫描仅在重建时（按压/松手/能力变化）发生。alpha=0 在 SourceOver 下不改变底图，故逐像素等价；不改布局/按钮/颜色/命中区。首次打一条 `N8 overlay bbox bar=... rail=...`；按几何估算可少约 6.8 万像素/帧的透明混合，实际以设备日志为准。
 - 未合入 808 任何修复；未改 808 源码/快照/两包/Release；无新功能；不改分辨率/JPEG/LUT/NR/对焦逻辑。当日无新真机日志，“4 秒级主线程停顿”未定位，本轮不猜、不宣称修复。
 - 第四次修订 N8 包：内置 14,556,488 `0B106893A07D1B915444F7B3664D7E92C49B6B8872156A451828595D5AB9B613`；无内置 886,124 `87F9CB6D2F93DDC91BF226D21F1E2153AAACD14833129333E354F6F38ECE3B16`。构建 EXITS=0,0（Pcam.exe 626,272 bytes）；verify ALL PASS；final_audit2 exit 0；**未真机**。
+
+## 三·八十、2026-12-26 808 负片→正片渐显改 1.2 秒（仅 808；N8 未动）
+
+- 22:11 日志 `pcam_diag_20261226_221105.log`（808 `Pcam v1.22`）：22:10:40.834 负片 base 到达时就启动 3s 渐显，但成片预览 22:10:43.588 才 ready → `fadeS_in=-2753ms`，实际只剩 247ms；此前两次会话 -2616/-2781ms，也是只剩 0.22–0.38s。所以用户看到“负片渐显一闪就没了”。
+- 本次 808 `pcamwindow.cpp`：`kDevFadeMs=1200`；`onDevPreviews` stage0 不再起播（保持黑白模糊占位+转圈）；graded 成片预览抵达（stage2）才起播完整 1.2s 负片→正片；若早先 snapshot 渐显在跑，以真实成片预览为准重起完整 1.2s。旧兜底 `lutStage(2)`、`onDevSnapshot` 路径一并改 1.2s。新增 `DEV fade end dur=.. elapsed=.. frames=.. avgGap=.. maxGap=..` 帧统计。不改 N8。
+- 808 包：内置 14,633,948 `AD21DA03E1CA9C5E34B38A4BC519D8BDF28F36EA0899C6862578A4D92489B099`；无内置 963,584 `B9A98DC4390CB91CCA6C6E24B8CD5213BB5204E36174896C19E444FA69AFBAEC`（Pcam.exe 704,224 bytes）。N8 两包仍 14,556,488 `0B106893…` / 886,124 `87F9CB6D…`。构建 EXITS=0,0；verify ALL PASS；final_audit2 exit 0；**未真机**。详见 docs/95。

@@ -269,6 +269,8 @@ static quint32 nrSeedFor(const QString &src, int nr)
 }
 
 static const QSize kDevPreviewFit(820, 460);   // 2026-12-23：冲洗预览像素高于屏幕约100（屏高360→460），4:3约613×460、16:9约818×460，保清晰度
+static const int kDevFadeMs = 1200;   // 2026-12-26 808：负片→正片 1.2 秒渐显（原 3s；慢预览下只剩0.2–0.4s，改为正片就绪才起播）
+static qint64 g_devFadeClockS = -1, g_devFadePrevMs = 0, g_devFadeMaxGap = 0; static int g_devFadeFrames = 0;   // 2026-12-26：渐显帧统计日志（不改行为）
 // 2026-12-23：快速预览解码 —— 与内置素材库快速预览同一策略：JPEG 直接按目标宽 DCT 缩印（setScaledSize），
 // 并 setQuality(49) 让 Qt JPEG 用 JDCT_IFAST、关闭 fancy upsampling。首屏480档按约1/8解码(500x375)、
 // 调NR的800档按约1/4解码(1000x750)，不再为小预览整幅解 4000x3000；失败回退整幅 load 再 scaled（正确性兜底）。
@@ -2334,7 +2336,7 @@ PCamWindow::PCamWindow(bool direct, QWidget *parent) : QWidget(parent),
     m_lutFolderSel(0), m_lutFoldScroll(0), m_lutFoldScroll0(0), m_lutScrFold(false),
     m_lutFoldRowsSel(-9999), m_lutFoldRowsCount(-1), m_optRowsSel(-9999),
     m_sat(0), m_contrast(0), m_bright(0), m_adjOpen(false), m_adjResetTap(false), m_pressSwallowed(false),
-    m_devPending(false), m_devFade(false), m_devFadeT0(0), m_devFadeS(0), m_devFadeDur(3000), m_devRefine(false), m_devDelOutAfterSave(false),
+    m_devPending(false), m_devFade(false), m_devFadeT0(0), m_devFadeS(0), m_devFadeDur(kDevFadeMs), m_devRefine(false), m_devDelOutAfterSave(false),
     m_optKind(0), m_optSel(-1), m_optScroll(0), m_optTransT(0), m_optTrans(false), m_optTransClosing(false), m_optTransPrepared(false), m_optTransSwallowTouch(false), m_optTransT0(0), m_optTransFrames(0), m_optTransLastMs(0), m_optTransMaxGap(0),
     m_pressId(0), m_drag(false), m_scroll0(0),
     m_resizeTries(0), m_resizeGaveUp(false),
@@ -3422,7 +3424,7 @@ void PCamWindow::captureOne()
         m_devGraded0 = QImage();
         m_restore0Pending = false;
             grabVfNeg();                                    // 仅生成冲图页的“虚化占位”素材（不是成片/渐显目标）
-    enterDevNow();                                  // 用户要求：拍完马上进入冲图界面开始3秒渐显，不再等闪光/300ms静止画面
+    enterDevNow();                                  // 2026-12-26：拍完马上进入冲图界面；正片预览就绪后完整1.2秒渐显，不再等闪光/300ms静止画面
     }
     update(vfRect());
 }
@@ -3820,7 +3822,7 @@ void PCamWindow::enterDevNow()
     m_devBusy = true; m_devFinalizing = false; m_devConfirmWait = false; m_devShowLut = true; m_devStage = 0;
     m_devBase = QImage(); m_devGraded = QImage(); m_devGraded0 = QImage(); m_devNeg = QImage(); m_devSnap = QImage();
     m_devVFBase = makeDevPlaceholder(m_devVFBase);   // 仅虚化灰阶占位；真实成片预览到达后250ms淡入替换，绝不显示VF原图
-    m_devFade = false; m_devFadeS = 0; m_devFadeDur = 3000; m_devFadeFrom = QImage();
+    m_devFade = false; m_devFadeS = 0; m_devFadeDur = kDevFadeMs; m_devFadeFrom = QImage();
         m_devRefine = false;
     m_adjOpen = false;
     m_zoomUi = false; m_zoomSwPending = false; m_zoomSwApp = false; m_zoomT->stop();   // r85：进冲洗页 → 变焦手势状态复位
@@ -3862,7 +3864,7 @@ void PCamWindow::onDevSnapshot(const QByteArray &jpeg, int orient, const QString
     m_devSnap = im.convertToFormat(QImage::Format_RGB32);
     GLOG(QString("DEV real camera snapshot ready %1x%2 orient=%3 bytes=%4").arg(m_devSnap.width()).arg(m_devSnap.height()).arg(orient).arg(jpeg.size()));
     if (!m_devRefine && m_devGraded.isNull() && !m_devFade && m_devFadeS == 0) {
-        // 仪式感：用相机拍下的真实小图做3秒「真实负片→真实正片」渐显；正片目标必须套当前LUT+画面调节，才是成片所见即所得
+        // 仪式感：用相机拍下的真实小图做1.2秒「真实负片→真实正片」渐显；正片目标必须套当前LUT+画面调节，才是成片所见即所得
         QImage rawSnap = m_devSnap;
         QImage pos = rawSnap;
         if (m_lutOn && m_lut.isValid()) m_lut.apply(pos);
@@ -3873,9 +3875,9 @@ void PCamWindow::onDevSnapshot(const QByteArray &jpeg, int orient, const QString
             for (int x = 0; x < neg.width(); ++x) { const QRgb px = ln[x]; ln[x] = qRgb(255 - qRed(px), 255 - qGreen(px), 255 - qBlue(px)) | (px & 0xff000000); }
         }
         m_devSnap = pos; m_devNeg = neg; m_devFadeFrom = neg; m_devGraded = pos;
-        m_devFade = true; m_devFadeS = QDateTime::currentMSecsSinceEpoch(); m_devFadeDur = 3000;
+        m_devFade = true; m_devFadeS = QDateTime::currentMSecsSinceEpoch(); m_devFadeDur = kDevFadeMs;
         if (m_anim && !m_anim->isActive()) m_anim->start();
-        GLOG("DEV camera snapshot -> start 3s negative->positive fade (actual captured pixels, LUT+adjust applied to target)");
+        GLOG("DEV camera snapshot -> start 1.2s negative->positive fade (actual captured pixels, LUT+adjust applied to target)");
         if (m_surf == SDev) update(vfRect());   // 立刻以负片刷新第一帧，不等下一个动画节拍
     }
     if (m_surf == SDev && m_devGraded.isNull() && !m_devFade) update(vfRect());
@@ -3971,7 +3973,7 @@ void PCamWindow::onCaptured(const QString &path, int bytes, int err, int ms)
             m_devPath = path; m_devOut.clear(); m_devOutNr = -1; if (m_devOutPath.isEmpty()) m_devOutPath = uniqueLutPickPath(path, m_sdDrive); m_devBusy = true; m_devFinalizing = false; m_devConfirmWait = false; m_devShowLut = true; m_devStage = 0;
             m_devBase = QImage(); m_devGraded = QImage(); m_devGraded0 = QImage(); m_devNeg = QImage(); m_devSnap = QImage();
             m_devVFBase = makeDevPlaceholder(m_devVFBase);   // 仅虚化灰阶占位；真实成片预览到达后250ms淡入替换，绝不显示VF原图
-            m_devFade = false; m_devFadeS = 0; m_devFadeDur = 3000; m_devFadeFrom = QImage();
+            m_devFade = false; m_devFadeS = 0; m_devFadeDur = kDevFadeMs; m_devFadeFrom = QImage();
         m_devRefine = false;
             m_adjOpen = false;
             m_zoomUi = false; m_zoomSwPending = false; m_zoomSwApp = false; m_zoomT->stop();   // r85：进冲洗页 → 变焦手势状态复位
@@ -4763,12 +4765,12 @@ void PCamWindow::lutStage(const QString &src, int st, int jobId)
     if (st == 2) {
         // 预览成片到达 → 立即解锁 UI；首轮全尺寸定稿立即后台启动
         const qint64 tnow = QDateTime::currentMSecsSinceEpoch();
-        // 3秒仪式感：优先沿用相机实拍快照启动的负片→正片渐显；若尚未启动，则用真实原片负片→真实成片兜底启动
+        // 1.2秒仪式感：正片预览就绪后从真实原片负片→真实成片渐显（早先 snapshot 渐显若在跑，以真实预览重起完整时长）
         if (m_devRefine) m_devFade = false;
         else if (m_devFadeS == 0 && !m_devGraded.isNull()) {
-            m_devFade = true; m_devFadeS = tnow; m_devFadeDur = 3000; m_devFadeFrom = QImage();
+            m_devFade = true; m_devFadeS = tnow; m_devFadeDur = kDevFadeMs; m_devFadeFrom = QImage();
             if (m_anim && !m_anim->isActive()) m_anim->start();
-            GLOG("DEV PREVIEW ready -> start 3s fade from actual negative");
+            GLOG("DEV PREVIEW ready -> start 1.2s fade from actual negative (fallback)");
         }
         int delay = m_devBaseCached ? 650 : 0;
         m_devBusy = false;
@@ -4785,22 +4787,20 @@ void PCamWindow::onDevPreviews(const QString &src, const QImage &base, const QIm
     if (jobId != m_devJobId || !m_devBusy || src != m_devPath) return; // r28：jobId 校验，陈旧回传丢弃
     if (m_devStage == 0) {                      // r30：第一波（负片波）只更新 base/neg
         m_devBase = base; m_devNeg = neg;
-        if (!m_devRefine && !m_devFade && m_devFadeS == 0 && !neg.isNull()) {
-            // 无相机快照可用时的兜底：同样用真实原片的负片→真实成片做3秒仪式感（起点是实际JPEG像素）
-            m_devFade = true; m_devFadeS = QDateTime::currentMSecsSinceEpoch(); m_devFadeDur = 3000; m_devFadeFrom = QImage();
-            if (m_anim && !m_anim->isActive()) m_anim->start();
-            GLOG("DEV actual preview base ready -> start 3s fade from actual negative");
-        }
+        // 2026-12-26 808：此时只有负片、还没有正片（graded）。旧逻辑从这里起 3s 渐显，但真机 graded 晚 2.7–2.8s 才到，
+        // PREVIEW ready 时只剩 0.2–0.4s → 看起来“负片渐显一闪就没了”。现在保持黑白模糊占位，等 graded 到达才起播完整 1.2s。
+        if (!m_devRefine) GLOG("DEV actual preview base ready -> hold blurred placeholder for graded preview");
         if (m_surf == SDev) update(vfRect());
         return;
     }
     m_devBase = base; m_devNeg = neg; m_devGraded = graded;
     if (m_devJobNr == 0) m_devGraded0 = graded;   // r78/r84：按 job 提交时的 nr 判 0 档（不能看当前 m_nr，拖动中已变）
-    if (!m_devRefine && !m_devFade && m_devFadeS == 0 && !graded.isNull()) {
-        // 兜底：真正成片预览到达才开始3秒负片→成片渐显（起点用真实原片负片，不用取景帧）
-        m_devFade = true; m_devFadeS = QDateTime::currentMSecsSinceEpoch(); m_devFadeDur = 3000; m_devFadeFrom = QImage();
+    if (!m_devRefine && !graded.isNull()) {
+        // 2026-12-26 808：成片预览抵达的此刻才起播，完整 1.2s 负片→正片（从真实原片负片 m_devNeg 到成片预览）；
+        // 若早先有 camera snapshot 渐显正在跑，也以真实成片预览为准重起 1.2s，避免只剩尾部或硬切。
+        m_devFade = true; m_devFadeS = QDateTime::currentMSecsSinceEpoch(); m_devFadeDur = kDevFadeMs; m_devFadeFrom = QImage();
         if (m_anim && !m_anim->isActive()) m_anim->start();
-        GLOG("DEV real graded preview ready -> start 3s fade from actual negative");
+        GLOG(QString("DEV graded preview ready -> start 1.2s fade from actual negative (%1x%2)").arg(graded.width()).arg(graded.height()));
     }
     if (m_surf == SDev) update(vfRect());
 }
@@ -5920,6 +5920,8 @@ void PCamWindow::onAnim(){
         return;
     }
     if (m_devFade) {                                                      // r92：渐显到点 → 清标志 + 强制最终成片整屏帧
+        const qint64 avgGap = g_devFadeFrames > 1 ? (g_devFadePrevMs - m_devFadeS) / (g_devFadeFrames - 1) : 0;
+        GLOG(QString("DEV fade end dur=%1ms elapsed=%2ms frames=%3 avgGap=%4ms maxGap=%5ms").arg(m_devFadeDur).arg(fel).arg(g_devFadeFrames).arg(avgGap).arg(g_devFadeMaxGap));
         m_devFade = false;                                                //      （以前直接 stop → 可能定格在最后的半混合帧）
         update(vfRect());
         return;                                                           // 下一 tick 再进转圈分支
@@ -9422,9 +9424,13 @@ void PCamWindow::drawDev(QPainter &p)
     // WYSIWYG：等待真实成片预览时只显示虚化灰阶占位；真实预览到达后250ms淡入到实际成片（不使用VF取景帧冒充成片）
     const qint64 fel = qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - m_devFadeS);   // r92：墙钟回拨按 0
     if (m_devShowLut && m_devFade) {
+        { const qint64 ftNow = QDateTime::currentMSecsSinceEpoch();   // 2026-12-26：统计真实渐显帧间隔
+          if (g_devFadeClockS != m_devFadeS) { g_devFadeClockS = m_devFadeS; g_devFadePrevMs = m_devFadeS; g_devFadeMaxGap = 0; g_devFadeFrames = 0; }
+          if (g_devFadePrevMs > 0 && ftNow > g_devFadePrevMs) { const qint64 fg = ftNow - g_devFadePrevMs; if (fg > g_devFadeMaxGap) g_devFadeMaxGap = fg; }
+          g_devFadePrevMs = ftNow; ++g_devFadeFrames; }
         const QImage &fromf = m_devFadeFrom.isNull() ? (m_devNeg.isNull() ? m_devBase : m_devNeg) : m_devFadeFrom;
         if (fel < 0) cur = fromf;                                       // 1s 等待窗内 → 保持负片
-        else if (!m_devGraded.isNull() && fel < m_devFadeDur) {          // r51：m_devFadeDur=3600ms 渐显
+        else if (!m_devGraded.isNull() && fel < m_devFadeDur) {          // 2026-12-26：1.2s 线性渐显
             const int k256 = qBound(0, (int)(fel * 256 / qMax(1, m_devFadeDur)), 255);
             if (!fromf.isNull() && blendInto(m_devFadeBuf, fromf, m_devGraded, k256)) {   // r93：blendInto 自己校尺寸/格式
                 cur = m_devFadeBuf;                                       // 手动混合：单遍整数，渐显平滑不掉帧
@@ -9515,7 +9521,7 @@ void PCamWindow::drawDev(QPainter &p)
         }
         p.restore();   // 文字100%绘制状态结束
     }
-    // 用户要求：转圈与3秒渐显同步，最多允许超半秒；仅首轮“照片冲洗中”转圈受限（NR重冲洗/确认保存仍正常显示）
+    // 转圈与1.2秒渐显同步，最多允许超半秒；仅首轮“照片冲洗中”转圈受限（NR重冲洗/确认保存仍正常显示）
     const qint64 spinNow = QDateTime::currentMSecsSinceEpoch();
     const bool spinCapped = (!m_devRefine && !m_restore0AfterFinal && m_devFadeS > 0 && (spinNow - m_devFadeS > m_devFadeDur + 500));
     if (m_devConfirmWait || (m_devBusy && !m_restore0Pending && !spinCapped)) {
