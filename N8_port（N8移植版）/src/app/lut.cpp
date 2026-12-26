@@ -431,7 +431,12 @@ bool Lut::load(const QString &path)
     GLOG(QString("LUTLOAD %1 n=%2 bytes=%3 read=%4 hdr=%5 tok=%6 scan=%7 conv=%8 total=%9 scaled=%10")
          .arg(m_name).arg(expected).arg(raw.size()).arg(t1-t0).arg(t2-t1).arg(t3-t2).arg(t4-t3).arg(t5-t4).arg(t5-t0).arg(scaled ? 1 : 0));
     // 2026-12-25：缓存写回改后台线程池，UI线程不再等写盘；下次选同一张仍可命中磁盘缓存
+#ifndef PCAM_TARGET_N8
     QThreadPool::globalInstance()->start(new LutCacheSaveTask(path, expected, m_dmin, m_dmax, m_data));
+#else
+    // 2026-12-26 N8：QThreadPool::start 在真机选LUT时实测偶发阻塞 0.4–0.8s（LUTLOAD 224ms 后还要等0.5–0.9s），且后台写卡抢CPU；
+    // N8浏览LUT优先响应：不在选择时写缓存（已有缓存仍会LUTLOADCACHE命中；本会话内存缓存仍生效）。
+#endif
     return isValid();
 }
 

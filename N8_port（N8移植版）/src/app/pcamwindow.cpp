@@ -278,6 +278,21 @@ static const QSize kDevPreviewFit(480, 360);  // 2026-12-26 N8性能：图区实
 #else
 static const QSize kDevPreviewFit(820, 460);   // 2026-12-23：冲洗预览像素高于屏幕约100（屏高360→460），4:3约613×460、16:9约818×460，保清晰度
 #endif
+// 2026-12-26 N8触控手感：4px作为滑动阈值太低，N8手指按压漂移5–16px很常见 → 被误判滑动，LUT/选项点不中、返回/双击失效。
+// 抬手容差同步放宽；808保持原值不变。
+#ifdef PCAM_TARGET_N8
+static const int kTouchSlop = 24;       // 垂直列表：移动超过24px才进入滚动（此前4px）
+static const int kGalTouchSlop = 30;    // 看单图：平移判定门限（此前4px），避免点按/双击被识别为拖动
+static const int kTapTolMove = 24;      // 列表点按抬手容差
+static const int kGalTapTol = 32;       // 看单图点按/双击抬手容差
+static const int kGalGridTapTol = 24;   // 素材库网格点按容差
+#else
+static const int kTouchSlop = 4;
+static const int kGalTouchSlop = 4;
+static const int kTapTolMove = 16;
+static const int kGalTapTol = 16;
+static const int kGalGridTapTol = 8;
+#endif
 // 2026-12-23：快速预览解码 —— 与内置素材库快速预览同一策略：JPEG 直接按目标宽 DCT 缩印（setScaledSize），
 // 并 setQuality(49) 让 Qt JPEG 用 JDCT_IFAST、关闭 fancy upsampling。首屏480档按约1/8解码(500x375)、
 // 调NR的800档按约1/4解码(1000x750)，不再为小预览整幅解 4000x3000；失败回退整幅 load 再 scaled（正确性兜底）。
@@ -5569,34 +5584,54 @@ void PCamWindow::mouseMoveEvent(QMouseEvent *e)
     m_last = e->pos();
     // 列表页（LUT/素材库/二级选项）用更低拖动阈值：滑动即时响应，无"慢半秒"粘滞感
     const bool listSurf = (m_surf == SLut || m_surf == SGallery || m_surf == SOpt || m_surf == SSettings);
+#ifdef PCAM_TARGET_N8
+    // 2026-12-26 N8：Symbian 同时合成鼠标事件，若这里仍 5px 判拖动，触摸已放宽到24px也会被鼠标路径rolling抢走。
+    // 与触摸同一阈值；起手越阈时记一个扣除余量的拖动基准点，避免第一帧跳24px。
+    static QPoint s_n8DragRef;
+    const int listDragSlop = kTouchSlop;
+    const bool crossed = ((m_last - m_press).manhattanLength() > (listSurf ? listDragSlop : 14));
+    if (crossed) {
+        if (!m_drag && listSurf) {
+            const QPoint dd0 = m_last - m_press;
+            s_n8DragRef = m_press;
+            if (qAbs(dd0.x()) >= qAbs(dd0.y())) s_n8DragRef.rx() += (dd0.x() > 0 ? kTouchSlop : -kTouchSlop);
+            else s_n8DragRef.ry() += (dd0.y() > 0 ? kTouchSlop : -kTouchSlop);
+        }
+        m_drag = true;
+        if (m_surf == SDev) m_devLastTapT = 0;   // r102：冲洗页一拖动 → 清双击首击
+    }
+    const QPoint dragRef = (listSurf && m_drag) ? s_n8DragRef : m_press;
+#else
     if ((m_last - m_press).manhattanLength() > (listSurf ? 5 : 14)) {
         m_drag = true;
         if (m_surf == SDev) m_devLastTapT = 0;   // r102：冲洗页一拖动 → 清双击首击
     }
+    const QPoint &dragRef = m_press;
+#endif
     if (m_surf == SLut && m_drag && m_press.y() >= 48 && m_press.x() < 292) {
         if (m_press.x() < 140) {                                    // 左栏：文件夹列独立滑动
             m_lutScrFold = true;
-            m_lastDy = m_last.y() - m_press.y() - m_lutFoldScroll0 + m_lutFoldScroll;
-            const int ns = qBound(0, m_lutFoldScroll0 - (m_last.y() - m_press.y()), qMax(0, (m_lutDirs.size() + 1) * 36 - 308));
+            m_lastDy = m_last.y() - dragRef.y() - m_lutFoldScroll0 + m_lutFoldScroll;
+            const int ns = qBound(0, m_lutFoldScroll0 - (m_last.y() - dragRef.y()), qMax(0, (m_lutDirs.size() + 1) * 36 - 308));
             if (ns != m_lutFoldScroll) { m_lutFoldScroll = ns; update(); }   // r110：LUT 页一律整屏 update（r95 同款：Symbian raster 局部更新不稳）
         } else {                                                    // 右栏：LUT 列表独立滑动
             m_lutScrFold = false;
-            m_lastDy = m_last.y() - m_press.y() - m_scroll0 + m_lutScroll;
-            const int ns = qBound(0, m_scroll0 - (m_last.y() - m_press.y()), qMax(0, m_lutVis.size() * 36 - 308));
+            m_lastDy = m_last.y() - dragRef.y() - m_scroll0 + m_lutScroll;
+            const int ns = qBound(0, m_scroll0 - (m_last.y() - dragRef.y()), qMax(0, m_lutVis.size() * 36 - 308));
             if (ns != m_lutScroll) { m_lutScroll = ns; update(); }   // r110：整屏 update（防局部更新花屏）
         }
     } else if (m_surf == SGallery && m_drag && m_galView < 0) {
-        m_lastDy = m_last.y() - m_press.y() - m_scroll0 + m_galScroll;
-        const int ns = qBound(0, m_scroll0 - (m_last.y() - m_press.y()), qMax(0, (m_galFiles.size() + 2) / 3 * 193 - 316));
+        m_lastDy = m_last.y() - dragRef.y() - m_scroll0 + m_galScroll;
+        const int ns = qBound(0, m_scroll0 - (m_last.y() - dragRef.y()), qMax(0, (m_galFiles.size() + 2) / 3 * 193 - 316));
         if (ns != m_galScroll) { m_galScroll = ns; m_galLastScrollMs = QDateTime::currentMSecsSinceEpoch(); update(QRect(0, 46, 640, 314)); }
     } else if (m_surf == SOpt && m_drag) {
-        m_lastDy = m_last.y() - m_press.y() - m_scroll0 + m_optScroll;
+        m_lastDy = m_last.y() - dragRef.y() - m_scroll0 + m_optScroll;
         const int lo = (m_optKind == 6) ? 0 : -117;
-        const int ns = qBound(lo, m_scroll0 - (m_last.y() - m_press.y()), optScrollMax());
+        const int ns = qBound(lo, m_scroll0 - (m_last.y() - dragRef.y()), optScrollMax());
         if (ns != m_optScroll) { m_optScroll = ns; if (m_optKind != 6 && !m_optVals.isEmpty()) { int ci = (m_optScroll + 142) / 50; if (ci < 0) ci = 0; if (ci >= m_optVals.size()) ci = m_optVals.size() - 1; if (ci != m_optSel) { m_optSel = ci; m_optRowsSel = -9999; } } update((m_optKind == 6) ? QRect(0, 0, 230, 360) : QRect(0, 0, 640, 360)); }
     } else if (m_surf == SSettings && m_press.x() >= 8 && m_press.x() < 134 && m_press.y() >= 50 &&
                (m_last - m_press).manhattanLength() > 24) {   // 2026-12-19：只滚左列选项区；>24px 才算滚动（不抢点按/返回）
-        const int ns = qBound(0, m_scroll0 - (m_last.y() - m_press.y()), 254);   // 12行：末行底598，max254→滚到底末行底344，距屏幕底留16px
+        const int ns = qBound(0, m_scroll0 - (m_last.y() - dragRef.y()), 254);   // 12行：末行底598，max254→滚到底末行底344，距屏幕底留16px
         if (ns != m_setScroll) { m_setScroll = ns; update(); }
     } else if (m_surf == SMain && m_zoomSwPending && m_pressId == 0) {
         // r72：4:3 画面区域内竖向滑动 → 开始变焦手势（阈值 18px，避开点按抖动 ≤16px 的对焦）
@@ -5720,21 +5755,45 @@ void PCamWindow::mouseReleaseEvent(QMouseEvent *e)
     if (m_surf == SLut) {
         const bool scrolled = (m_lutScroll != m_scroll0) || (m_lutFoldScroll != m_lutFoldScroll0);
         if (scrolled && m_press.y() >= 48 && m_press.x() < 292) { m_kinSurf = 2; m_kinSpeed = qBound(-48, m_lastDy * 3 / 2, 48); if (m_kinSpeed >= 3 || m_kinSpeed <= -3) { m_kinAcc = 0; m_kinClk.start(); m_kinT->start(); } }
-        else if (!scrolled && tapDist <= 16) lutsTap(pt);
+        else if (!scrolled && tapDist <= kTapTolMove) lutsTap(
+#ifdef PCAM_TARGET_N8
+            m_press
+#else
+            pt
+#endif
+        );
         else if (!scrolled && m_press.x() < 120 && m_press.y() < 56 && tapDist <= 60) lutsTap(m_press);   // N8真机：左上返回手指抖动也触发
         m_drag = false;
         return;
     }
-    if (m_surf == SDev) { if (!m_drag || tapDist <= 16) devTap(pt); m_drag = false; return; }
+    if (m_surf == SDev) { if (!m_drag || tapDist <= kTapTolMove) devTap(
+#ifdef PCAM_TARGET_N8
+            m_press
+#else
+            pt
+#endif
+        ); m_drag = false; return; }
     if (m_surf == SSettings) {
-        if (m_setScroll == m_scroll0 && tapDist <= 24) settingsTap(pt);
+        if (m_setScroll == m_scroll0 && tapDist <= kTapTolMove) settingsTap(
+#ifdef PCAM_TARGET_N8
+            m_press
+#else
+            pt
+#endif
+        );
         else if (m_setScroll == m_scroll0 && m_press.x() < 120 && m_press.y() < 56 && tapDist <= 60) settingsTap(m_press);   // N8真机：左上返回抖动/冷却后补触发
         m_drag = false; return;
     }   // v83：滚动后即使手指回到按点附近也不能误触设置行
     if (m_surf == SGallery) {
         const bool scrolled = (m_galScroll != m_scroll0);
         if (scrolled) { m_kinSurf = 3; m_kinSpeed = qBound(-48, m_lastDy * 3 / 2, 48); if (m_kinSpeed >= 3 || m_kinSpeed <= -3) { m_kinAcc = 0; m_kinClk.start(); m_kinT->start(); } }
-        else if (tapDist <= 8 && !wasPinchTail) galleryTap(pt);
+        else if (tapDist <= kGalGridTapTol && !wasPinchTail) galleryTap(
+#ifdef PCAM_TARGET_N8
+            m_press
+#else
+            pt
+#endif
+        );
         else if (!wasPinchTail) {   // N8真机：左上返回单独放宽抖动（拇指在左上角易漂移>8px）
             const int gh = (m_galView >= 0) ? galHeaderOff(m_galZoom) : 0;
             if (gh < 46 && QRect(0, -gh, 120, 56).contains(m_press) && tapDist <= 60) galleryTap(m_press);
@@ -5749,7 +5808,13 @@ void PCamWindow::mouseReleaseEvent(QMouseEvent *e)
             if (m_optKind == 6) { m_kinSurf = 1; m_kinSpeed = qBound(-48, m_lastDy * 3 / 2, 48); if (m_kinSpeed >= 3 || m_kinSpeed <= -3) { m_kinAcc = 0; m_kinClk.start(); m_kinT->start(); } }
             else startOptWheelSnap();
         }
-        else if (tapDist <= 16) optTap(pt);
+        else if (tapDist <= kTapTolMove) optTap(
+#ifdef PCAM_TARGET_N8
+            m_press
+#else
+            pt
+#endif
+        );
         m_drag = false;
         return;
     }
@@ -5767,7 +5832,7 @@ void PCamWindow::mouseReleaseEvent(QMouseEvent *e)
         return;
     }
     // 左侧六个按钮：以「按下点」判定（手指释放时轻微漂移不算失手——此前按释放点判定导致点很多下无反应）
-    if (pid >= 10 && pid <= 15 && (!m_drag || tapDist <= 16)) {
+    if (pid >= 10 && pid <= 15 && (!m_drag || tapDist <= kTapTolMove)) {
         const int lk = leftKindAt(pid - 10, m_ndAvailSnap != 0,
                                   !m_capsKnownSnap != 0 || m_hasAfSnap != 0);
         if (lk >= 0) openOpt(lk);
@@ -5781,9 +5846,18 @@ void PCamWindow::mouseReleaseEvent(QMouseEvent *e)
         return;
     }
     if (pid == 43) { m_drag = false; return; }   // 按在调整按钮上但未命中：吞掉，绝不落入对焦
-    if (pt.y() < 48) {                                              // 顶部：LUT 条 / 尺寸画质条
-        if (QRect(114, 1, 200, 26).contains(pt)) openSurface(SLut);
-        else if (QRect(326, 1, 200, 26).contains(pt)) openOpt(6);   // 尺寸/画质 → 二级选择页
+    if (pt.y() < 48
+#ifdef PCAM_TARGET_N8
+        || m_press.y() < 48
+#endif
+        ) {                                              // 顶部：LUT 条 / 尺寸画质条
+#ifdef PCAM_TARGET_N8
+        const QPoint tp = m_press;
+#else
+        const QPoint tp = pt;
+#endif
+        if (QRect(114, 1, 200, 26).contains(tp)) openSurface(SLut);
+        else if (QRect(326, 1, 200, 26).contains(tp)) openOpt(6);   // 尺寸/画质 → 二级选择页
         return;
     }
     if ((!m_drag || tapDist <= 16) && pt.x() < 640 && camLive()) {         // 仅点按触发对焦；小抖动仍算点按（r18）
@@ -5924,8 +5998,14 @@ bool PCamWindow::event(QEvent *e)
                 if (m_galPinching) { GLOG(QString("GAL pinch end zoom=%1 vel=%2").arg(m_galZoom, 0, 'f', 2).arg(m_galPinchVel, 0, 'f', 2)); if (m_galPinchPrevT > 0 && QDateTime::currentMSecsSinceEpoch() - m_galPinchPrevT > 90) m_galPinchVel = 0; m_galPinching = false; m_galReanchor = true; m_galPinchTail = true; m_touchTapHandled = true; m_touchScr = false; if (qAbs(m_galPinchVel) > 0.12 || m_galZoom < 1.0 || m_galZoom > 10.0) { const qreal tz = qBound((qreal)1.0, (qreal)(m_galZoom + m_galPinchVel * 0.22), (qreal)10.0); if (qAbs(tz - m_galZoom) > 0.02) { m_galZoomAnimFrom = m_galZoom; m_galZoomAnimTo = tz; m_galZoomAnimDur = 260; m_galZoomAnimPanFrom = m_galPan; { const QRect gvT = galViewArea(tz); qreal mxT = 0, myT = 0; galPanMax(m_galFitW * tz, m_galFitH * tz, gvT, &mxT, &myT, tz); m_galZoomAnimPanTo = QPointF(qBound(-mxT, mxT, m_galPan.x()), qBound(-myT, myT, m_galPan.y())); } m_galZoomAnimClock.restart(); if (m_galZoomAnimT) m_galZoomAnimT->start(); } } m_galPinchVel = 0; m_galPinchPrevT = 0; te->accept(); return true; }
                 const QPoint up = pts.isEmpty() ? m_touchLast : QPoint(pts[pts.size() - 1].pos().x(), pts[pts.size() - 1].pos().y());
                 bool isTap = false;
-                if (!m_touchTapHandled && !m_galPinchTail && !m_touchScr && e->type() == QEvent::TouchEnd && (up - m_touchStart).manhattanLength() <= 16) {
-                    m_galPan = m_galPanAtTouch; galleryTap(up); isTap = true;
+                if (!m_touchTapHandled && !m_galPinchTail && !m_touchScr && e->type() == QEvent::TouchEnd && (up - m_touchStart).manhattanLength() <= kGalTapTol) {
+                    m_galPan = m_galPanAtTouch;
+#ifdef PCAM_TARGET_N8
+                    galleryTap(m_touchStart);   // 2026-12-26 N8：用按下点命中，抬手抖动不再让返回/双击脱靶
+#else
+                    galleryTap(up);
+#endif
+                    isTap = true;
                 }
 #ifdef Q_OS_SYMBIAN
                 if (e->type() == QEvent::TouchEnd && m_touchScr) {   // 审计修复：用自管惯性替代坐标不匹配的AKN物理（原实现pan只能向一个方向，底部看不到还会自动回弹向下）
@@ -5957,7 +6037,15 @@ bool PCamWindow::event(QEvent *e)
             } else if (e->type() == QEvent::TouchUpdate) {
                 const QPoint panPrev = m_touchLast;
                 m_touchLast = ip;
-                if (!m_touchScr && (ip - m_touchStart).manhattanLength() > 4) { m_touchScr = true; s_galTapT = 0; m_touchTapHandled = false; }
+                if (!m_touchScr && (ip - m_touchStart).manhattanLength() > kGalTouchSlop) {
+                    m_touchScr = true; s_galTapT = 0; m_touchTapHandled = false;
+#ifdef PCAM_TARGET_N8
+                    // 2026-12-26 N8：越过30px才起手平移，扣掉阈值余量，第一帧不跳30px
+                    const QPoint gd0 = ip - m_touchStart;
+                    if (qAbs(gd0.x()) >= qAbs(gd0.y())) m_galPanAtTouch.rx() -= (gd0.x() > 0 ? kGalTouchSlop : -kGalTouchSlop);
+                    else m_galPanAtTouch.ry() -= (gd0.y() > 0 ? kGalTouchSlop : -kGalTouchSlop);
+#endif
+                }
                 if (m_touchScr) {
                     const qint64 flingNow = QDateTime::currentMSecsSinceEpoch(); const qint64 flingDt = flingNow - m_galTouchLastT;
                     if (flingDt > 0) {
@@ -5979,7 +6067,15 @@ bool PCamWindow::event(QEvent *e)
                 }
             } else {
                 bool isTap = false;
-                if (!m_touchTapHandled && !m_galPinchTail && (ip - m_touchStart).manhattanLength() <= 16) { m_galPan = m_galPanAtTouch; galleryTap(ip); isTap = true; }   // 以终点判点按：手抖<=16px仍算；捏合余指不算点击
+                if (!m_touchTapHandled && !m_galPinchTail && (ip - m_touchStart).manhattanLength() <= kGalTapTol) {
+                    m_galPan = m_galPanAtTouch;
+#ifdef PCAM_TARGET_N8
+                    galleryTap(m_touchStart);   // 2026-12-26 N8：按下点命中
+#else
+                    galleryTap(ip);
+#endif
+                    isTap = true;
+                }   // 以终点判点按：手抖<=容差仍算；捏合余指不算点击
                 m_touchScr = false;
                 if (isTap) m_touchTapHandled = true;   // 只有真调用galleryTap才吞合成鼠标；纯平移不吞，否则左缘划返会被挡掉（m_galPinchTail 留到 mouseRelease 消费）
                 te->accept(); update(); return true;
@@ -6015,7 +6111,17 @@ bool PCamWindow::event(QEvent *e)
                 const qint64 tt = m_touchClk.elapsed();
                 if (m_tsN < 8) { m_tsY[m_tsN] = ip.y(); m_tsT[m_tsN] = tt; m_tsN++; }
                 else { for (int k = 1; k < 8; k++) { m_tsY[k - 1] = m_tsY[k]; m_tsT[k - 1] = m_tsT[k]; } m_tsY[7] = ip.y(); m_tsT[7] = tt; }
-                if (!m_touchScr && (ip - m_touchStart).manhattanLength() > 4) m_touchScr = true;   // 判定为滑动（4px 低阈值：列表响应不"慢半秒"）
+                if (!m_touchScr && (ip - m_touchStart).manhattanLength() > kTouchSlop) {
+                    m_touchScr = true;   // N8 24px/808 4px：N8手指抖动不再被当成列表滑动
+#ifdef PCAM_TARGET_N8
+                    const QPoint ld0 = ip - m_touchStart;
+                    if (qAbs(ld0.y()) >= qAbs(ld0.x())) {
+                        m_touchLast.setY(m_touchStart.y() + (ld0.y() > 0 ? kTouchSlop : -kTouchSlop));
+                    } else {
+                        m_touchLast = ip;   // 横向起手：本帧不产生竖向滚动
+                    }
+#endif
+                }
                 // 左缘起手横向右滑=返回：不进入列表滚动，TouchEnd统一执行 edgeBackSwipe（放大看图时左缘是平移）
                 const bool edgeListSurf = (m_surf == SOpt || m_surf == SLut || m_surf == SGallery || m_surf == SSettings);
                 if (edgeListSurf && m_touchStart.x() < 18 && (ip.x() - m_touchStart.x()) > 8 && qAbs(ip.x() - m_touchStart.x()) > qAbs(ip.y() - m_touchStart.y())
@@ -6052,12 +6158,17 @@ bool PCamWindow::event(QEvent *e)
                     const int surf = (m_surf == SOpt) ? 1 : (m_surf == SLut ? 2 : (m_surf == SGallery ? 3 : 0));
                     if (surf) {
                         // r18：小抖动算点按；2026-12-25：素材库更严格——实际滚动过/滚动位置变了就绝不算点击，阈值16→8px
-                        const int tapLim = (surf == 3) ? 8 : 16;
+                        const int tapLim = (surf == 3) ? kGalGridTapTol : kTapTolMove;
                         const bool tapOk = (surf == 3) ? (!m_touchScrolledList && m_galScroll == m_scroll0 && (ip - m_touchStart).manhattanLength() <= tapLim) : (!m_touchScrolledList && (ip - m_touchStart).manhattanLength() <= tapLim);
                         if (tapOk) {
-                            if (surf == 1) { m_optScroll = m_scroll0; optTap(ip); }
-                            else if (surf == 2) { m_lutScroll = m_scroll0; m_lutFoldScroll = m_lutFoldScroll0; m_drag = false; lutsTap(ip); }
-                            else { m_galScroll = m_scroll0; galleryTap(ip); }
+#ifdef PCAM_TARGET_N8
+                            const QPoint tapPtN8 = m_touchStart;   // 2026-12-26 N8：点按用按下点命中，抬手漂移不再脱靶
+#else
+                            const QPoint tapPtN8 = ip;
+#endif
+                            if (surf == 1) { m_optScroll = m_scroll0; optTap(tapPtN8); }
+                            else if (surf == 2) { m_lutScroll = m_scroll0; m_lutFoldScroll = m_lutFoldScroll0; m_drag = false; lutsTap(tapPtN8); }
+                            else { m_galScroll = m_scroll0; galleryTap(tapPtN8); }
                             m_drag = false;
                             m_touchTapHandled = true;   // v1.22 r120 修订：TouchEnd 已处理 → 合成 mouseRelease 不再重复
                             dirtyAll();
@@ -7315,6 +7426,11 @@ void PCamWindow::startLutPickSave()
 // 不因触摸取消、不等静置；改选LUT才会abort旧任务。用户点保存时若未就绪，startLutPickSave把worker提Normal并转圈等。
 void PCamWindow::scheduleLutPickPrep()
 {
+#ifdef PCAM_TARGET_N8
+    // 2026-12-26 N8：浏览LUT时不做自动全尺寸“择图预执行”（Idle后台也会抢CPU，真机选LUT/翻看卡顿）；
+    // 用户点“保存效果”时 startLutPickSave 会直接调用 startLutPickPrep 以 Normal 优先级执行一次并转圈等待。
+    return;
+#endif
     if (m_lutPickSaving) return;   // 2026-12-23存图稳定硬保护：保存等待期间，任何自动调度都绝不能扰动在途prep/其gate
     if (!m_fg || m_surf != SLut || m_lutPickPath.isEmpty() || !m_lutOn || !m_lut.isValid()) return;
     if (m_lutPickPrepReady && !m_lutPickPrepTmp.isEmpty() && m_lutPickPrepPath == m_lutPath && QFile::exists(m_lutPickPrepTmp)) return;
