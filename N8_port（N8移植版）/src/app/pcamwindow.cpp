@@ -2937,7 +2937,6 @@ void PCamWindow::onCamState(int st)
                 || (!m_triedBaseline && m_baselineLeversOn));
         if (st == CamEngine::Failed && !(m_captureRetry == 1 && willAutoReopen)) m_captureRetry = 0;
     }
-    const int prevSt = (int)m_camState;   // 2026-12-26 N8：区分开相机Ready与拍照完Capturing→Ready，前者才自动预对焦
     m_camState = st;   // v50：任何状态变化先写入UI快照
     m_captureCmdPending = false;   // v74：任何状态信号都说明上一条CmdCapture已被相机线程处理/状态已变化
     // v83：Opening已到说明请求已生效，m_camState==Opening 本身就能防重复；不能在这里把旧Opening重新置pending，
@@ -2999,11 +2998,7 @@ void PCamWindow::onCamState(int st)
         const bool vfPausedPage = (m_surf == SLut || m_surf == SSettings || m_surf == SDev || m_surf == SGallery || m_surf == SOpt);   // 用户明确：N8选项页保持灰色，不恢复实时预览
         if (vfPausedPage) camSend(m_cam, CamEngine::CmdSetVfPaused, true);   // 静态页/冲洗页重新暂停取景器
         else if (m_fg) camSend(m_cam, CamEngine::CmdSetVfPaused, false);   // 新相机Ready时若处于实时取景页，必须清掉可能遗留的暂停意图，否则一直显示“正在启动传感器…”（直到切页再回才恢复）
-#ifdef PCAM_TARGET_N8
-        if (prevSt != (int)CamEngine::Capturing) QTimer::singleShot(800, this, SLOT(afRelock()));   // 2026-12-26 N8：仅开相机Ready后首次静默预对焦；拍照后的Ready不再起AF
-#else
         QTimer::singleShot(800, this, SLOT(afRelock()));    // 引擎就绪后静默锁焦（自动模式提前对好焦）
-#endif
         if (m_captureRetry == 1) {   // 2026-12-25：-18自动重开后，等afRelock起焦，Ready+1100ms自动重拍一次
             if (m_fg && m_surf == SMain) {
                 GLOG("CAPTURE retry armed -> auto shoot 1100ms after camera Ready");
@@ -3052,6 +3047,16 @@ void PCamWindow::onFrame(const QImage &frame)
     // 静态全屏页面（设置 / LUT 库）：取景帧继续来但不必逐帧重绘（省 CPU；LUT 列表滚动时尤其明显）
 #ifdef PCAM_TARGET_N8
     if (m_surf != SMain) return;   // r123-N8：SOpt 保持灰色/暂停取景器（用户确认 N8 不用实时预览）
+    {   // 2026-12-26 N8 诊断：记录主界面 onFrame 到达间隔（区分相机限速 vs 绘制耗时；每120帧一条，开销可忽略）
+        static int s_n8vfN = 0; static qint64 s_n8vfT0 = 0, s_n8vfPrev = 0, s_n8vfMax = 0;
+        const qint64 nowF = QDateTime::currentMSecsSinceEpoch();
+        if (s_n8vfT0 == 0) { s_n8vfT0 = nowF; s_n8vfPrev = nowF; }
+        else { const qint64 gap = nowF - s_n8vfPrev; if (gap > s_n8vfMax) s_n8vfMax = gap; s_n8vfPrev = nowF; }
+        if (++s_n8vfN >= 120) {
+            GLOG(QString("N8 VFUI frames=%1 avgGap=%2ms maxGap=%3ms").arg(s_n8vfN).arg((nowF - s_n8vfT0) / qMax(1, s_n8vfN - 1)).arg(s_n8vfMax));
+            s_n8vfN = 0; s_n8vfT0 = 0; s_n8vfPrev = 0; s_n8vfMax = 0;
+        }
+    }
 #else
     if (m_surf != SMain && m_surf != SOpt) return;
     if (m_surf == SOpt && (m_touchScr || m_optSnap || (m_kinSurf == 1 && m_kinT->isActive()))) return;
@@ -3082,11 +3087,10 @@ void PCamWindow::prescaleVf()
     w &= ~1; h &= ~1;
     const int sw = src.width(), sh = src.height();
 #ifdef PCAM_TARGET_N8
-    // 2026-12-26 N8性能：取景帧基本就是显示尺寸（480×360，或 636×358→640×360）时，
-    // 不再做整幅双线性4点采样；仅按源尺寸做一次高光肩映射，随后按目标尺寸贴图（≤4px差由QPainter最近邻缩放）。
-    const bool near1to1 = (qAbs(sw - w) <= 4 && qAbs(sh - h) <= 4);
-    if (near1to1) {
-        if (m_vfDisp.size() != src.size()) m_vfDisp = QImage(src.size(), QImage::Format_RGB32);
+    // 2026-12-26 N8性能：源与目标≤4px差（480×360，或636×358→640×360）时，直接最近邻展开到目标640×360，
+    // 只做一次高光肩查表；不做4点双线性，也不把636×358交给QPainter缩放（目标与屏幕1:1 blit）。
+    if (qAbs(sw - w) <= 4 && qAbs(sh - h) <= 4) {
+        if (m_vfDisp.size() != QSize(w, h)) m_vfDisp = QImage(w, h, QImage::Format_RGB32);
         if (m_vfDisp.isNull()) { GLOG("VF prescale N8 allocation failed -> use source"); return; }
         static unsigned char gMap5f[32], gMap6f[64], gMap8f[256];
         static bool gMapFastReady = false;
@@ -3096,17 +3100,23 @@ void PCamWindow::prescaleVf()
             for (int v = 0; v < 64; v++) gMap6f[v] = (unsigned char)hlSoft((v * 255 + 31) / 63);
             for (int v = 0; v < 256; v++) gMap8f[v] = (unsigned char)hlSoft(v);
         }
+        static int gXn[640], gYn[360]; static int gNsw = -1, gNsh = -1, gNw = -1, gNh = -1;
+        if (gNsw != sw || gNsh != sh || gNw != w || gNh != h) {
+            gNsw = sw; gNsh = sh; gNw = w; gNh = h;
+            for (int x = 0; x < w; x++) gXn[x] = qMin(sw - 1, x * sw / w);
+            for (int y = 0; y < h; y++) gYn[y] = qMin(sh - 1, y * sh / h);
+        }
         if (src.format() == QImage::Format_RGB16) {
-            for (int y = 0; y < sh; y++) {
-                const ushort *sln = (const ushort *)src.constScanLine(y);
+            for (int y = 0; y < h; y++) {
+                const ushort *sln = (const ushort *)src.constScanLine(gYn[y]);
                 QRgb *dln = (QRgb *)m_vfDisp.scanLine(y);
-                for (int x = 0; x < sw; x++) { const ushort v = sln[x]; dln[x] = qRgb(gMap5f[(v >> 11) & 31], gMap6f[(v >> 5) & 63], gMap5f[v & 31]); }
+                for (int x = 0; x < w; x++) { const ushort v = sln[gXn[x]]; dln[x] = qRgb(gMap5f[(v >> 11) & 31], gMap6f[(v >> 5) & 63], gMap5f[v & 31]); }
             }
         } else {
-            for (int y = 0; y < sh; y++) {
-                const QRgb *sln = (const QRgb *)src.constScanLine(y);
+            for (int y = 0; y < h; y++) {
+                const QRgb *sln = (const QRgb *)src.constScanLine(gYn[y]);
                 QRgb *dln = (QRgb *)m_vfDisp.scanLine(y);
-                for (int x = 0; x < sw; x++) { const QRgb c = sln[x]; dln[x] = qRgb(gMap8f[qRed(c)], gMap8f[qGreen(c)], gMap8f[qBlue(c)]); }
+                for (int x = 0; x < w; x++) { const QRgb c = sln[gXn[x]]; dln[x] = qRgb(gMap8f[qRed(c)], gMap8f[qGreen(c)], gMap8f[qBlue(c)]); }
             }
         }
         return;
@@ -3402,11 +3412,7 @@ void PCamWindow::shutter()
         m_shootAfterAf = false;              // 倒计时期间完成的对焦不触发拍摄（到点由 shootNow 统一拍）
         m_afRetry = 0;
         // 延时等待过程中自动对焦：倒计时开始立即发起 AF，等完若还在对焦则拍时静默等待完成
-#ifndef PCAM_TARGET_N8
         if (m_af != 1) startAf(m_afPt.isNull() ? vfRect().center() : m_afPt);
-#else
-        // 2026-12-26 N8：倒计时结束由 shootNow 重新对焦一次即可（不在倒计时开始先AF，避免拍时二次AF）
-#endif
         update(vfRect()); return;
     }
     shootNow();
@@ -3436,15 +3442,6 @@ void PCamWindow::shootNow()
     m_afRetry = 0;
     if (!m_hasAfSnap != 0) { captureOne(); return; }   // r122-N8：无 AF 能力 → 直接拍
     if (m_mfOn) { m_shootAfterAf = true; return; }   // r85：焦点扫描进行中 → 等扫完再拍，别用扫描途中的中间焦距拍照
-#ifdef PCAM_TARGET_N8
-    // 2026-12-26 N8：隐式/点按AF关闭后，旧锁（启动时或选项页焦段试对焦留下）不代表当前场景；
-    // 触摸/实体快门都重新AF，半按保持时仍直接复用本次半按的锁，避免“按快门直接拍糊”。
-    // 半按AF若已失败(m_af==3)仍保持半按再全按，也不直接拍糊：同样先清0走fresh AF/超焦复核。
-    if (!m_afShotPending && (m_af == 3 || (!m_halfDown && m_af == 2))) {
-        GLOG("N8 shutter: drop stale focus state -> fresh AF");
-        m_af = 0;
-    }
-#endif
     if (m_af == 3) { captureOne(); return; }                        // r44：上次对焦已失败 → 直接拍（不再重跑阶梯「拉风箱抽搐」）
     if (m_af == 2) { captureOne(); return; }                        // 已锁定：零对焦直接拍（对焦锁保持到下次场景变化）
     if (m_af == 1) { m_shootAfterAf = true; return; }               // 静默对焦进行中：等待完成直接拍，绝不打断重启拉风箱
@@ -3561,9 +3558,6 @@ void PCamWindow::startAf(const QPoint &pt, bool shootPending, bool fromTap)
 {
     if (!m_fg) return;   // v90：后台不发起AF
     if (!m_hasAfSnap != 0) return;   // r122-N8：无 AF 能力 → 不设 ROI、不点灯、不发 AF（保留 N8 gate）
-#ifdef PCAM_TARGET_N8
-    if (fromTap) return;   // 2026-12-26 N8：无ROI（ROI NewL -5 / AF area=0x0），点按坐标不生效；不让取景器点按触发整轮AF
-#endif
     if (m_camState != CamEngine::Ready || m_openPending || m_captureCmdPending) return;   // v74
     if (m_afRetargetPending && m_af == 1) {   // 已在等旧 AF 排空：只更新“最后意图”，不重复取消/起表
         if (shootPending || m_shootAfterAf) return;
@@ -3700,7 +3694,7 @@ void PCamWindow::onAfDone(bool ok, int attemptId)
 #ifdef PCAM_TARGET_N8
     // N8 无 ROI 接口（启动 ROI NewL -5 / AF area supported=0x0）→ v10 官方 1×1 点 ROI 在 N8 是空操作；
     // 只打一发 Single 失败就直接红，体感是“点按没对焦”。恢复 N8 的保守兜底：Single→Normal→Hyper（灯保持）。
-    const bool afWillRetry = (m_surf == SMain) && !ok && ((!m_shootAfterAf && (m_afRetry == 0 || m_afRetry == 2)) || (m_shootAfterAf && m_afRetry < 3));   // 2026-12-26 N8：快门AF失败转超焦复核时灯保持
+    const bool afWillRetry = (m_surf == SMain) && !ok && !m_shootAfterAf && (m_afRetry == 0 || m_afRetry == 2);
 #else
     const bool afWillRetry = false;   // v10：搬运官方 still 流程——一次 Single，不再自动 CAF/Normal/Hyper 兜底；失败就红
 #endif
@@ -3712,19 +3706,6 @@ void PCamWindow::onAfDone(bool ok, int attemptId)
     if (wasFallback && ok) m_afFallbackOk = true;   // r32：超焦兜底锁上（不是点对焦成功）→ 框琥珀色，提醒"没对在点上"
     if (!wasFallback) m_afFallbackOk = false;   // 官方对焦点成功统一显示成功，不因超焦/无穷远另判琥珀
     if (m_surf != SMain && m_surf != SOpt) { m_af = 0; m_afFallbackOk = false; m_mfOn = false; m_shootAfterAf = false; m_afRetry = 0; update(vfRect()); return; }   // 其他二级页面：结果不保留成旧锁；普通选项页要保留换档后的对焦结果
-#ifdef PCAM_TARGET_N8
-    if (!ok && m_shootAfterAf && m_afRetry < 3) {
-        // 2026-12-26 N8：快门触发的AF失败时不再直接拍糊；跳过150ms红框/普通档，立即转超焦(0x20)复核一次（实测约0.2–0.3s成功率高），仍失败才按原逻辑直拍。
-        m_afRetry = 3; m_afFallback = true;
-        camSend(m_cam, CamEngine::CmdSetFocusRange, 0x20);
-        if (m_afLight) { camSend(m_cam, CamEngine::CmdSetAfLight, 1); m_afLightTmp = true; }
-        m_af = 1;
-        camSend(m_cam, CamEngine::CmdStartAf);
-        GLOG("N8 shutter AF failed -> hyperfocal retry before capture");
-        update(vfRect());
-        return;
-    }
-#endif
     if (!ok && m_shootAfterAf) {       // r44：按快门触发的对焦失败 → 直接拍，不再走红框/换焦段重试整个阶梯
         m_shootAfterAf = false; m_afRetry = 0; m_afShotPending = true;
         GLOG("AF failed (shoot pending) -> capture after official 100ms delay");
@@ -4064,9 +4045,7 @@ void PCamWindow::onCaptured(const QString &path, int bytes, int err, int ms)
             if (m_afFallback) camSend(m_cam, CamEngine::CmdSetFocusRange, m_focus);
             m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; m_afRetargetPending = false;
             camSend(m_cam, CamEngine::CmdCancelAf);
-            #ifndef PCAM_TARGET_N8
             QTimer::singleShot(900, this, SLOT(afRelock()));
-            #endif
             m_afterShotHalf = false;
         } else m_afterShotHalf = true;
         if (err == -18 && m_fg) {   // KErrNotReady：重启后相机处于坏capture态；自动关/重开一次（与改尺寸恢复同理）
@@ -4125,9 +4104,7 @@ void PCamWindow::onCaptured(const QString &path, int bytes, int err, int ms)
         if (!m_halfDown) {
             if (m_afFallback) camSend(m_cam, CamEngine::CmdSetFocusRange, m_focus);   // v2：清状态前先恢复焦段
             m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; camSend(m_cam, CamEngine::CmdCancelAf);
-            #ifndef PCAM_TARGET_N8
             QTimer::singleShot(900, this, SLOT(afRelock()));
-            #endif
             m_afterShotHalf = false;
         } else m_afterShotHalf = true;   // v4：半按仍按住拍到 → 松键后补做拍后重确认
         refreshInfo();
@@ -4144,9 +4121,7 @@ void PCamWindow::onCaptured(const QString &path, int bytes, int err, int ms)
     if (!m_halfDown) {
         if (m_afFallback) camSend(m_cam, CamEngine::CmdSetFocusRange, m_focus);   // v2：清状态前先恢复焦段
         m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; camSend(m_cam, CamEngine::CmdCancelAf);
-        #ifndef PCAM_TARGET_N8
         QTimer::singleShot(900, this, SLOT(afRelock()));
-        #endif
         m_afterShotHalf = false;
     } else m_afterShotHalf = true;   // v4：半按仍按住拍到 → 松键后补做拍后重确认
     refreshInfo();
@@ -4225,9 +4200,6 @@ void PCamWindow::hwKey(int scan, bool down)
         if (down && camLive() && m_surf == SMain) {
             m_afterShotHalf = false;   // 新半按手势开始（此前拍到状态已由 onCaptured 设置；若在 up 时已处理则此处清零无害）
             // v4：半按也只对已选点；已锁定(2)不重跑，正在对焦(1)不打断（否则会把好锁改成中心）
-#ifdef PCAM_TARGET_N8
-            if (m_af == 2 || m_af == 3) m_af = 0;   // 2026-12-26 N8：隐式AF已停，旧锁不代表本次半按场景 → 半按重新AF
-#endif
             if (m_af == 0 || m_af == 3) startAf(m_afPt.isNull() ? vfRect().center() : m_afPt);
         } else if (!down && !m_shootAfterAf && m_camState == CamEngine::Ready) {
             if (m_af == 1 && !m_afRetargetPending) {   // 只取消“还没完成的半按尝试”；m_af==2 的成功锁保留，m_af==0/3 不动
@@ -4236,9 +4208,7 @@ void PCamWindow::hwKey(int scan, bool down)
                 m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; m_afShotPending = false; m_afRetargetPending = false;   // v47
                 if (m_afLightTmp) { m_afLightTmp = false; camSend(m_cam, CamEngine::CmdSetAfLight, afLightDesired()); }
                 update(vfRect());
-                #ifndef PCAM_TARGET_N8
                 if (m_surf == SMain) m_relockT->start();   // 同一已选点、有限一次；afRelock 只在 Idle 生效
-                #endif
             } else if (m_afterShotHalf && (m_af == 2 || m_af == 3)) {
                 // v4 P1：半按保持拍完时 onCaptured 跳过清状态；松键补做拍后重确认，避免下一张直拍旧锁
                 camSend(m_cam, CamEngine::CmdCancelAf);
@@ -4246,9 +4216,7 @@ void PCamWindow::hwKey(int scan, bool down)
                 m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; m_afShotPending = false; m_afRetargetPending = false;   // v47
                 if (m_afLightTmp) { m_afLightTmp = false; camSend(m_cam, CamEngine::CmdSetAfLight, afLightDesired()); }
                 update(vfRect());
-                #ifndef PCAM_TARGET_N8
                 if (m_surf == SMain) m_relockT->start();
-                #endif
             }
             m_afterShotHalf = false;
         }
@@ -4984,19 +4952,12 @@ void PCamWindow::resumeVf()
     m_scaledFrame = -1;                      // r77：恢复取景器 → 丢弃旧的缩放帧缓存，下一帧一定重新取景
     m_vfDisp = QImage();
     update(vfRect());
-    #ifndef PCAM_TARGET_N8
     m_relockT->start();                                  // 取景器恢复后静默锁焦：按快门时不再现对焦（单飞定时器合并重复调度）
-    #endif
 }
 
 // 静默自动锁焦：回到拍摄界面/取景器恢复后提前对好焦，按快门直接拍摄（消除快门时二次对焦与拉风箱感）
 void PCamWindow::afRelock()
 {
-#ifdef PCAM_TARGET_N8
-    // 2026-12-26 N8性能：隐式AF仅保留相机Ready后首次（m_surf==SMain）；点按/返回取景/拍后/重选尺寸不再自动起AF。
-    // 选项页改焦段由 optTap 直接 startAf；快门对焦仍保留（shootNow）。
-    if (m_surf != SMain) return;
-#endif
     if (!m_fg) return;   // v83：后台不发起静默对焦
     if ((m_surf != SMain && m_surf != SOpt) || m_count > 0) return;   // 普通选项页内换对焦档也要真的跑 AF
     if (m_camState != CamEngine::Ready) return;
@@ -5350,7 +5311,15 @@ void PCamWindow::lutDone(const QString &src, const QString &dst, bool ok, int jo
         const QString bkn = dst + ".nr0";
         if (m_nr0Path != bkn && QFile::exists(bkn)) m_nr0Path = bkn;
     }
-    if (m_surf == SDev && m_devBaseCached && !(m_devNrZeroActive && m_devConfirmWait) && m_nr != 0 && m_nr != m_devFinalNr) {
+#ifdef PCAM_TARGET_N8
+    if (m_surf == SDev && m_devBaseCached && m_devNrZeroActive && m_nr != 0 && m_nr != m_devFinalNr)
+        GLOG(QString("N8 zero-view: skip heavy NR requeue (nr=%1 finalNr=%2); submit on demand").arg(m_nr).arg(m_devFinalNr));
+#endif
+    if (m_surf == SDev && m_devBaseCached
+#ifdef PCAM_TARGET_N8
+        && !m_devNrZeroActive   // 2026-12-26 N8：正在看0档时不要自动排调整档全尺寸NR（实测它会饿住UI，确认0档/返回要等1.7s）；确认/调参时再按需提交
+#endif
+        && !(m_devNrZeroActive && m_devConfirmWait) && m_nr != 0 && m_nr != m_devFinalNr) {
         // 全尺寸LUT底图完成后，构建期间用户的NR改动才落地：本次结果是旧NR；自动在缓存底图上续跑最新NR定稿。
         // 生效0档但未在等待确认时也续跑最新NR成片，保证随后切回调整档/确认调整档拿到最新成片；0档确认等待中则直接用.nr0离开。
         GLOG(QString("DEV full result nr=%1 outdated; queue latest nr=%2 on cached LUT base").arg(m_devFinalNr).arg(m_nr));
@@ -5817,11 +5786,9 @@ void PCamWindow::mouseReleaseEvent(QMouseEvent *e)
         else if (QRect(326, 1, 200, 26).contains(pt)) openOpt(6);   // 尺寸/画质 → 二级选择页
         return;
     }
-#ifndef PCAM_TARGET_N8
     if ((!m_drag || tapDist <= 16) && pt.x() < 640 && camLive()) {         // 仅点按触发对焦；小抖动仍算点按（r18）
         startAf(pt, false, true);            // 点按对焦（唯一带 1x1 ROI 的路径）：所有焦段模式均支持（在所选焦段内合焦）
     }
-#endif
 }
 
 // ================================================================ 触摸滚动（比鼠标合成事件更连续，列表滑动顺滑）
@@ -6212,6 +6179,9 @@ static void drawEvHistogram(QPainter &p, const QByteArray &bins)
 void PCamWindow::paintEvent(QPaintEvent *ev)
 {
     QPainter p(this);
+#ifdef PCAM_TARGET_N8
+    const qint64 n8PaintT0 = QDateTime::currentMSecsSinceEpoch();   // 2026-12-26 N8：每120次主界面paint打印平均/最大绘制耗时
+#endif
     p.setClipRegion(ev->region());
     if (m_optTrans) {   // 2026-12-25：400ms OutCubic 转场；只 blit 预渲染层，不在动画里重建 m_bar
         if (g_rspT0) { GLOG(QString("RSP tran frame %1ms after input (closing=%2)").arg(QDateTime::currentMSecsSinceEpoch() - g_rspT0).arg(m_optTransClosing ? 1 : 0)); g_rspT0 = 0; }
@@ -6257,14 +6227,29 @@ void PCamWindow::paintEvent(QPaintEvent *ev)
         GLOG(QString("RSP paint %1ms after input (surf=%2)").arg(QDateTime::currentMSecsSinceEpoch() - g_rspT0).arg((int)m_surf));
         g_rspT0 = 0;
     }
+#ifdef PCAM_TARGET_N8
+    if (m_surf == SMain && !m_optTrans) {
+        static int s_n8pN = 0; static qint64 s_n8pSum = 0, s_n8pMax = 0;
+        const qint64 d = qMax<qint64>(0, QDateTime::currentMSecsSinceEpoch() - n8PaintT0);
+        s_n8pN++; s_n8pSum += d; if (d > s_n8pMax) s_n8pMax = d;
+        if (s_n8pN >= 120) { GLOG(QString("N8 PAINT main n=%1 avg=%2ms max=%3ms").arg(s_n8pN).arg(s_n8pSum / s_n8pN).arg(s_n8pMax)); s_n8pN = 0; s_n8pSum = 0; s_n8pMax = 0; }
+    }
+#endif
 }
 
 void PCamWindow::drawVf(QPainter &p)
 {
     const QRect vf = vfRect();
-    p.fillRect(vf, kInk);
     const QRect t = drawLiveFrame(p);
+    if (!t.isNull() && t != vf) {
+        // 2026-12-26 N8：图片覆盖区不再整屏 fillRect，只补未被取景图覆盖的黑边（16:9满屏时零填充）
+        if (t.top() > vf.top()) p.fillRect(QRect(vf.left(), vf.top(), vf.width(), t.top() - vf.top()), kInk);
+        if (t.bottom() < vf.bottom()) p.fillRect(QRect(vf.left(), t.bottom() + 1, vf.width(), vf.bottom() - t.bottom()), kInk);
+        if (t.left() > vf.left()) p.fillRect(QRect(vf.left(), t.top(), t.left() - vf.left(), t.height()), kInk);
+        if (t.right() < vf.right()) p.fillRect(QRect(t.right() + 1, t.top(), vf.right() - t.right(), t.height()), kInk);
+    }
     if (t.isNull()) {
+        p.fillRect(vf, kInk);
         // r118：用户给的 相机.svg 图标（已栅格化为 :/camera_state.png）+ 状态文字
         //       图标在文字上方隔 2 个字符；整组在界面内上下左右等边居中（四周环绕居中）
         static QImage camIc;
@@ -6384,12 +6369,7 @@ QRect PCamWindow::drawLiveFrame(QPainter &p, bool cover, bool skipLut, bool forc
     QRect t(vf.left() + (vf.width() - w) / 2, vf.top() + (vf.height() - h) / 2, w, h);
     // 绘制时用最新帧预缩放（低延迟 + 未绘制帧不浪费 CPU）
     prescaleVf();
-#ifdef PCAM_TARGET_N8
-    const bool n8Near1to1 = (!m_vfDisp.isNull() && qAbs(m_vfDisp.width() - t.width()) <= 4 && qAbs(m_vfDisp.height() - t.height()) <= 4);
-    const QImage &src = n8Near1to1 ? m_vfDisp : src0;
-#else
     const QImage &src = (!m_vfDisp.isNull() && m_vfDisp.size() == t.size()) ? m_vfDisp : src0;
-#endif
     const bool anyAdj = (m_ev != 0 || m_wb != 0 || g16 != 65536 || adjOn);
     if (anyAdj) {
         QImage disp = src; disp.detach();
@@ -6599,6 +6579,24 @@ void PCamWindow::drawOverlays(QPainter &p)
       static const QImage aOn(QString::fromLatin1(":/btn6_on.png"));
       const QImage &ab = adjOn ? aOn : aOff;
       const qreal bh = 56.0 * 1024.0 / 1693.0;
+#ifdef PCAM_TARGET_N8
+      // 2026-12-26 N8：底部“调整”按钮预渲染缓存（4状态×中英），取景每帧只贴图，不再每帧做字体排版+平滑缩放
+      static QImage g_adjBtnCache[8];
+      const int ak = (adjOn ? 1 : 0) | ((m_pressId == 43) ? 2 : 0) | (g_uiEn ? 4 : 0);
+      if (g_adjBtnCache[ak].isNull()) {
+          const int ih = qRound(bh);
+          QImage im(56, ih, QImage::Format_ARGB32_Premultiplied); im.fill(0);
+          QPainter ip(&im); ip.setRenderHint(QPainter::SmoothPixmapTransform, true);
+          QRectF ibr(0, 0, 56, bh);
+          if (!ab.isNull()) ip.drawImage(ibr, ab);
+          txtInkCentered(ip, ibr.toRect(), U("调整"), 14, true, adjOn ? kInk : kCream);
+          ip.end();
+          g_adjBtnCache[ak] = im;
+      }
+      QRectF br(320 - 28.0, 339 - bh / 2.0, 56, qRound(bh));
+      if (m_pressId == 43) br.translate(0, 2);
+      p.drawImage(br.topLeft(), g_adjBtnCache[ak]);
+#else
       QRectF br(320 - 28.0, 339 - bh / 2.0, 56, bh);
       if (m_pressId == 43) br.translate(0, 2);
       if (!ab.isNull()) {
@@ -6606,6 +6604,7 @@ void PCamWindow::drawOverlays(QPainter &p)
       }
       // 2026-12-23：下方“调整”按钮改用统一txtInkCentered（不再手算墨迹坐标/手工-1偏移），在按钮br内墨迹盒居中
       txtInkCentered(p, br.toRect(), U("调整"), 14, true, adjOn ? kInk : kCream);
+#endif
     }
 }
 
@@ -7537,7 +7536,12 @@ void PCamWindow::scanGallery()
         if (!reopenName.isEmpty() && all[i].first == reopenName && QFile::exists(m_galReopenPath)) chosen = m_galReopenPath;   // 第二轮：保存后重开必须回到刚写出的那一张
         m_galFiles << chosen;
     }
+#ifndef PCAM_TARGET_N8
     galThumbCacheSweep(m_galFiles);   // 2026-12-23：清不在当前图库的旧磁盘缓存/孤儿tmp，并执行64MB总量配额（不删live当前key）
+#else
+    // 2026-12-26 N8：首次开素材库时该同步扫盘实测约0.5s（STAT数十张+缓存目录）；改为不阻塞开页。
+    // 删除照片时 galThumbCacheRemove 仍会清对应缓存；同源旧版本缓存由 galThumbCacheStore 替换清理。
+#endif
     {   // 2026-12-23：裁掉已不在图库/源size+mtime已变的缩略图内存缓存（删除/外部替换后不再命中旧图）
         QSet<QString> live; for (int i = 0; i < m_galFiles.size(); ++i) live.insert(m_galFiles[i]);
         for (QHash<QString, QImage>::iterator it = m_galThumbs.begin(); it != m_galThumbs.end(); ) {
@@ -8037,6 +8041,33 @@ static QRect galleryCoverSourceRect(const QSize &sz, const QSize &dst)
     return sr;
 }
 
+// 2026-12-26 N8：素材库网格缩略图预缩到显示框182×122缓存（一次缩放，之后纯1:1 blit），避免滚动/停止每帧smooth缩放6张408×306
+static QHash<qint64, QImage> g_galGridDispCache;
+static QImage galleryGridDisp(const QImage &th)
+{
+    if (th.isNull()) return QImage();
+    const qint64 k = th.cacheKey();
+    QHash<qint64, QImage>::const_iterator it = g_galGridDispCache.constFind(k);
+    if (it != g_galGridDispCache.constEnd()) return it.value();
+    const QSize dst(182, 122);
+    const QRect sr = galleryCoverSourceRect(th.size(), dst);
+    QImage out = sr.isValid() ? th.copy(sr).scaled(dst, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_RGB32) : QImage();
+    if (!out.isNull()) { if (g_galGridDispCache.size() >= 48) g_galGridDispCache.clear(); g_galGridDispCache.insert(k, out); }
+    return out;
+}
+// 2026-12-26 N8：网格名称/字体测量按路径缓存（滚动/每帧不再重复QFileInfo+字体排版）
+static QHash<QString, QString> g_galGridNameCache;
+static QString galleryGridName(const QString &path)
+{
+    QHash<QString, QString>::const_iterator it = g_galGridNameCache.constFind(path);
+    if (it != g_galGridNameCache.constEnd()) return it.value();
+    const QString nm = QFileInfo(path).baseName();
+    const QString el = QFontMetrics(fntForText(12, true, nm)).elidedText(nm, Qt::ElideRight, 182);
+    if (g_galGridNameCache.size() >= 160) g_galGridNameCache.clear();
+    g_galGridNameCache.insert(path, el);
+    return el;
+}
+
 // 2026-12-23：素材库胶片相框：资源只解码/缩放一次，静态QImage复用（196×185，约145KB），所有卡片共享，减少内存与逐帧缩放。
 static const QImage &galleryFrameCard()
 {
@@ -8045,7 +8076,10 @@ static const QImage &galleryFrameCard()
     if (!tried) {
         tried = true;
         QImage src(QString::fromLatin1(":/gallery_frame.png"));
-        if (!src.isNull()) img = src.scaled(196, 185, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        if (!src.isNull()) {
+            if (src.width() == 196 && src.height() == 185) img = src.convertToFormat(QImage::Format_ARGB32_Premultiplied);   // 2026-12-26 N8：资源已预缩到显示尺寸，首开素材库不再现解1000×943
+            else img = src.scaled(196, 185, Qt::IgnoreAspectRatio, Qt::SmoothTransformation).convertToFormat(QImage::Format_ARGB32_Premultiplied);
+        }
     }
     return img;
 }
@@ -8219,14 +8253,23 @@ void PCamWindow::drawGallery(QPainter &p)
         const QRect inner(xx + 7, yy + 27, 182, 122);   // 新翻转相框灰区（源1000×943：y135..759→yy+27..149；原样使用不翻回）
         const QImage th = m_galThumbs.value(m_galFiles.value(i));
         if (!th.isNull()) {
+#ifdef PCAM_TARGET_N8
+            const QImage thd = galleryGridDisp(th);   // 2026-12-26 N8：预缩到182×122后纯blit（滚动/停手同图，不再per-frame平滑缩放）
+            if (!thd.isNull()) p.drawImage(inner.topLeft(), thd);
+#else
             // 2026-12-23：灰区内等比cover铺满（按缩略图与灰区实际比例居中裁边，不拉伸）→不再下方留空
             p.save(); p.setRenderHint(QPainter::SmoothPixmapTransform, !galScrolling);
             p.drawImage(inner, th, galleryCoverSourceRect(th.size(), inner.size()));   // 2026-12-24：恢复cover填充，不要灰边
             p.restore();
+#endif
         } else if (m_galBad.contains(i)) txtInkCentered(p, inner, U("无法预览"), 11, true, kDim);
         // 2026-12-23：名称直接金色显示在相框上方黑区，不画任何文字背景牌、不遮孔位
+#ifdef PCAM_TARGET_N8
+        txtInkCentered(p, QRect(xx + 4, yy + ch - 21, cw - 8, 24), galleryGridName(m_galFiles[i]), 12, true, QColor(0xff, 0xbd, 0x00));
+#else
         const QString nm = QFileInfo(m_galFiles[i]).baseName();
         txtInkCentered(p, QRect(xx + 4, yy + ch - 21, cw - 8, 24), QFontMetrics(fntForText(12, true, nm)).elidedText(nm, Qt::ElideRight, cw - 14), 12, true, QColor(0xff, 0xbd, 0x00));   // 2026-12-23：名称移回图片下方原位置（镜像顶部偏移），颜色 #ffbd00，仍12粗体无底板
+#endif
     }
     p.restore();
     if (m_galFiles.isEmpty()) {
@@ -8985,9 +9028,7 @@ void PCamWindow::optTap(const QPoint &pt)
                 if (m_camState == CamEngine::Ready) { m_openPending = true; QTimer::singleShot(10, this, SLOT(openEngineDeferred())); }   // v82
 #endif
                 openSurface(SMain);
-                #ifndef PCAM_TARGET_N8
                 QTimer::singleShot(400, this, SLOT(afRelock()));   // 同尺寸重选不会触发 Ready，也要重新 AF
-                #endif
                 return;
             }
         }
@@ -9102,11 +9143,7 @@ void PCamWindow::optTap(const QPoint &pt)
                 QTimer::singleShot(600, this, SLOT(resumeVf()));             // 600ms 后重启：AE 重新测光，ISO 效果立即呈现
             }
             dirtyAll();
-#ifdef PCAM_TARGET_N8
-            if (kickFocus) { GLOG("OPT focus range -> single AF (N8 explicit)"); startAf(vfRect().center(), false, false); }
-#else
             if (kickFocus) { GLOG("OPT focus range -> AF immediately (no 400ms wait)"); afRelock(); }
-#endif
             return;
         }
     }
