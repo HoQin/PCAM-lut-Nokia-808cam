@@ -273,7 +273,11 @@ static quint32 nrSeedFor(const QString &src, int nr)
     return h ? h : 1u;
 }
 
+#ifdef PCAM_TARGET_N8
+static const QSize kDevPreviewFit(480, 360);  // 2026-12-26 N8性能：图区实际480×360，预览/即时NR按1:1像素处理，避免820×460超采样
+#else
 static const QSize kDevPreviewFit(820, 460);   // 2026-12-23：冲洗预览像素高于屏幕约100（屏高360→460），4:3约613×460、16:9约818×460，保清晰度
+#endif
 // 2026-12-23：快速预览解码 —— 与内置素材库快速预览同一策略：JPEG 直接按目标宽 DCT 缩印（setScaledSize），
 // 并 setQuality(49) 让 Qt JPEG 用 JDCT_IFAST、关闭 fancy upsampling。首屏480档按约1/8解码(500x375)、
 // 调NR的800档按约1/4解码(1000x750)，不再为小预览整幅解 4000x3000；失败回退整幅 load 再 scaled（正确性兜底）。
@@ -1285,7 +1289,11 @@ protected:
             // ============ r28：快速预览管线（800 宽小图 → 预览上屏即解锁） ============
             QSize os;
             // r45：nr==0 的首次预览直接缩到 480 显示宽（原来 800 宽做 LUT 再缩 → 白做一倍像素的 LUT/缩放）
+#ifdef PCAM_TARGET_N8
+            const int prevW = 480;   // 2026-12-26 N8性能：按实际480×360图区解码/预览，减少解码、LUT、NR、缩放像素量
+#else
             const int prevW = 820;   // 2026-12-23：预览解码统一820宽，配合460高显示框
+#endif
             const qint64 tpv0 = QDateTime::currentMSecsSinceEpoch();
             QString pvMode;
             QImage pv = pcamPreviewDecode(j.src, prevW, &os, j.data, &pvMode);   // j.data 非空=用内存缓冲（还没写盘）
@@ -2646,7 +2654,11 @@ void PCamWindow::loadSettings()
         || m_sdDrive[0] == 'C' || m_sdDrive[0] == 'D' || m_sdDrive[0] == 'E' || m_sdDrive[0] == 'Z')
         m_sdDrive = "F";
     m_lutOn = iniInt(s, "lut", 0) != 0;
+#ifdef PCAM_TARGET_N8
+    m_lutPreview = iniInt(s, "lutpreview", 0) != 0; m_lutSel = iniInt(s, "lutsel", -1);   // 2026-12-26 N8性能：新装默认关实时LUT取景预览（UI提示会卡）；用户手动开启仍保留
+#else
     m_lutPreview = iniInt(s, "lutpreview", 1) != 0; m_lutSel = iniInt(s, "lutsel", -1);
+#endif
     m_lutPins = s.value("lutpins").toStringList();     // r47：置顶(收藏)的 LUT
     m_lutPath = s.value("lutpath").toString();          // r87：选中 LUT 的完整路径（跨重扫保持选择）
     m_jpegQ = iniInt(s, "jpegq", 80);
@@ -2925,6 +2937,7 @@ void PCamWindow::onCamState(int st)
                 || (!m_triedBaseline && m_baselineLeversOn));
         if (st == CamEngine::Failed && !(m_captureRetry == 1 && willAutoReopen)) m_captureRetry = 0;
     }
+    const int prevSt = (int)m_camState;   // 2026-12-26 N8：区分开相机Ready与拍照完Capturing→Ready，前者才自动预对焦
     m_camState = st;   // v50：任何状态变化先写入UI快照
     m_captureCmdPending = false;   // v74：任何状态信号都说明上一条CmdCapture已被相机线程处理/状态已变化
     // v83：Opening已到说明请求已生效，m_camState==Opening 本身就能防重复；不能在这里把旧Opening重新置pending，
@@ -2986,7 +2999,11 @@ void PCamWindow::onCamState(int st)
         const bool vfPausedPage = (m_surf == SLut || m_surf == SSettings || m_surf == SDev || m_surf == SGallery || m_surf == SOpt);   // 用户明确：N8选项页保持灰色，不恢复实时预览
         if (vfPausedPage) camSend(m_cam, CamEngine::CmdSetVfPaused, true);   // 静态页/冲洗页重新暂停取景器
         else if (m_fg) camSend(m_cam, CamEngine::CmdSetVfPaused, false);   // 新相机Ready时若处于实时取景页，必须清掉可能遗留的暂停意图，否则一直显示“正在启动传感器…”（直到切页再回才恢复）
+#ifdef PCAM_TARGET_N8
+        if (prevSt != (int)CamEngine::Capturing) QTimer::singleShot(800, this, SLOT(afRelock()));   // 2026-12-26 N8：仅开相机Ready后首次静默预对焦；拍照后的Ready不再起AF
+#else
         QTimer::singleShot(800, this, SLOT(afRelock()));    // 引擎就绪后静默锁焦（自动模式提前对好焦）
+#endif
         if (m_captureRetry == 1) {   // 2026-12-25：-18自动重开后，等afRelock起焦，Ready+1100ms自动重拍一次
             if (m_fg && m_surf == SMain) {
                 GLOG("CAPTURE retry armed -> auto shoot 1100ms after camera Ready");
@@ -3063,6 +3080,38 @@ void PCamWindow::prescaleVf()
     int w = 640, h = w * src.height() / qMax(1, src.width());
     if (h > 360) { h = 360; w = h * src.width() / qMax(1, src.height()); }
     w &= ~1; h &= ~1;
+    const int sw = src.width(), sh = src.height();
+#ifdef PCAM_TARGET_N8
+    // 2026-12-26 N8性能：取景帧基本就是显示尺寸（480×360，或 636×358→640×360）时，
+    // 不再做整幅双线性4点采样；仅按源尺寸做一次高光肩映射，随后按目标尺寸贴图（≤4px差由QPainter最近邻缩放）。
+    const bool near1to1 = (qAbs(sw - w) <= 4 && qAbs(sh - h) <= 4);
+    if (near1to1) {
+        if (m_vfDisp.size() != src.size()) m_vfDisp = QImage(src.size(), QImage::Format_RGB32);
+        if (m_vfDisp.isNull()) { GLOG("VF prescale N8 allocation failed -> use source"); return; }
+        static unsigned char gMap5f[32], gMap6f[64], gMap8f[256];
+        static bool gMapFastReady = false;
+        if (!gMapFastReady) {
+            gMapFastReady = true;
+            for (int v = 0; v < 32; v++) gMap5f[v] = (unsigned char)hlSoft((v * 255 + 15) / 31);
+            for (int v = 0; v < 64; v++) gMap6f[v] = (unsigned char)hlSoft((v * 255 + 31) / 63);
+            for (int v = 0; v < 256; v++) gMap8f[v] = (unsigned char)hlSoft(v);
+        }
+        if (src.format() == QImage::Format_RGB16) {
+            for (int y = 0; y < sh; y++) {
+                const ushort *sln = (const ushort *)src.constScanLine(y);
+                QRgb *dln = (QRgb *)m_vfDisp.scanLine(y);
+                for (int x = 0; x < sw; x++) { const ushort v = sln[x]; dln[x] = qRgb(gMap5f[(v >> 11) & 31], gMap6f[(v >> 5) & 63], gMap5f[v & 31]); }
+            }
+        } else {
+            for (int y = 0; y < sh; y++) {
+                const QRgb *sln = (const QRgb *)src.constScanLine(y);
+                QRgb *dln = (QRgb *)m_vfDisp.scanLine(y);
+                for (int x = 0; x < sw; x++) { const QRgb c = sln[x]; dln[x] = qRgb(gMap8f[qRed(c)], gMap8f[qGreen(c)], gMap8f[qBlue(c)]); }
+            }
+        }
+        return;
+    }
+#endif
     // 2026-12-25 回退：恢复08:02的预缩放/高光肩处理（1:1快路径改变观感，先回退保画质）。
     if (m_vfDisp.size() != QSize(w, h)) m_vfDisp = QImage(w, h, QImage::Format_RGB32);
     if (m_vfDisp.isNull()) {
@@ -3070,7 +3119,7 @@ void PCamWindow::prescaleVf()
         if (!warned) { warned = true; GLOG("VF prescale allocation failed -> use source"); }
         return;
     }
-    const int sw = src.width(), sh = src.height(), sw1 = sw - 1, sh1 = sh - 1;
+    const int sw1 = sw - 1, sh1 = sh - 1;
     // 采样因子预计算（尺寸稳定，一次计算）
     static int gXp[640], gXf[640], gXq[640], gYp[360], gYf[360], gYq[360];
     static int gXnf[640], gYnf[360];
@@ -3353,7 +3402,11 @@ void PCamWindow::shutter()
         m_shootAfterAf = false;              // 倒计时期间完成的对焦不触发拍摄（到点由 shootNow 统一拍）
         m_afRetry = 0;
         // 延时等待过程中自动对焦：倒计时开始立即发起 AF，等完若还在对焦则拍时静默等待完成
+#ifndef PCAM_TARGET_N8
         if (m_af != 1) startAf(m_afPt.isNull() ? vfRect().center() : m_afPt);
+#else
+        // 2026-12-26 N8：倒计时结束由 shootNow 重新对焦一次即可（不在倒计时开始先AF，避免拍时二次AF）
+#endif
         update(vfRect()); return;
     }
     shootNow();
@@ -3383,6 +3436,15 @@ void PCamWindow::shootNow()
     m_afRetry = 0;
     if (!m_hasAfSnap != 0) { captureOne(); return; }   // r122-N8：无 AF 能力 → 直接拍
     if (m_mfOn) { m_shootAfterAf = true; return; }   // r85：焦点扫描进行中 → 等扫完再拍，别用扫描途中的中间焦距拍照
+#ifdef PCAM_TARGET_N8
+    // 2026-12-26 N8：隐式/点按AF关闭后，旧锁（启动时或选项页焦段试对焦留下）不代表当前场景；
+    // 触摸/实体快门都重新AF，半按保持时仍直接复用本次半按的锁，避免“按快门直接拍糊”。
+    // 半按AF若已失败(m_af==3)仍保持半按再全按，也不直接拍糊：同样先清0走fresh AF/超焦复核。
+    if (!m_afShotPending && (m_af == 3 || (!m_halfDown && m_af == 2))) {
+        GLOG("N8 shutter: drop stale focus state -> fresh AF");
+        m_af = 0;
+    }
+#endif
     if (m_af == 3) { captureOne(); return; }                        // r44：上次对焦已失败 → 直接拍（不再重跑阶梯「拉风箱抽搐」）
     if (m_af == 2) { captureOne(); return; }                        // 已锁定：零对焦直接拍（对焦锁保持到下次场景变化）
     if (m_af == 1) { m_shootAfterAf = true; return; }               // 静默对焦进行中：等待完成直接拍，绝不打断重启拉风箱
@@ -3499,6 +3561,9 @@ void PCamWindow::startAf(const QPoint &pt, bool shootPending, bool fromTap)
 {
     if (!m_fg) return;   // v90：后台不发起AF
     if (!m_hasAfSnap != 0) return;   // r122-N8：无 AF 能力 → 不设 ROI、不点灯、不发 AF（保留 N8 gate）
+#ifdef PCAM_TARGET_N8
+    if (fromTap) return;   // 2026-12-26 N8：无ROI（ROI NewL -5 / AF area=0x0），点按坐标不生效；不让取景器点按触发整轮AF
+#endif
     if (m_camState != CamEngine::Ready || m_openPending || m_captureCmdPending) return;   // v74
     if (m_afRetargetPending && m_af == 1) {   // 已在等旧 AF 排空：只更新“最后意图”，不重复取消/起表
         if (shootPending || m_shootAfterAf) return;
@@ -3635,7 +3700,7 @@ void PCamWindow::onAfDone(bool ok, int attemptId)
 #ifdef PCAM_TARGET_N8
     // N8 无 ROI 接口（启动 ROI NewL -5 / AF area supported=0x0）→ v10 官方 1×1 点 ROI 在 N8 是空操作；
     // 只打一发 Single 失败就直接红，体感是“点按没对焦”。恢复 N8 的保守兜底：Single→Normal→Hyper（灯保持）。
-    const bool afWillRetry = (m_surf == SMain) && !ok && !m_shootAfterAf && (m_afRetry == 0 || m_afRetry == 2);
+    const bool afWillRetry = (m_surf == SMain) && !ok && ((!m_shootAfterAf && (m_afRetry == 0 || m_afRetry == 2)) || (m_shootAfterAf && m_afRetry < 3));   // 2026-12-26 N8：快门AF失败转超焦复核时灯保持
 #else
     const bool afWillRetry = false;   // v10：搬运官方 still 流程——一次 Single，不再自动 CAF/Normal/Hyper 兜底；失败就红
 #endif
@@ -3647,6 +3712,19 @@ void PCamWindow::onAfDone(bool ok, int attemptId)
     if (wasFallback && ok) m_afFallbackOk = true;   // r32：超焦兜底锁上（不是点对焦成功）→ 框琥珀色，提醒"没对在点上"
     if (!wasFallback) m_afFallbackOk = false;   // 官方对焦点成功统一显示成功，不因超焦/无穷远另判琥珀
     if (m_surf != SMain && m_surf != SOpt) { m_af = 0; m_afFallbackOk = false; m_mfOn = false; m_shootAfterAf = false; m_afRetry = 0; update(vfRect()); return; }   // 其他二级页面：结果不保留成旧锁；普通选项页要保留换档后的对焦结果
+#ifdef PCAM_TARGET_N8
+    if (!ok && m_shootAfterAf && m_afRetry < 3) {
+        // 2026-12-26 N8：快门触发的AF失败时不再直接拍糊；跳过150ms红框/普通档，立即转超焦(0x20)复核一次（实测约0.2–0.3s成功率高），仍失败才按原逻辑直拍。
+        m_afRetry = 3; m_afFallback = true;
+        camSend(m_cam, CamEngine::CmdSetFocusRange, 0x20);
+        if (m_afLight) { camSend(m_cam, CamEngine::CmdSetAfLight, 1); m_afLightTmp = true; }
+        m_af = 1;
+        camSend(m_cam, CamEngine::CmdStartAf);
+        GLOG("N8 shutter AF failed -> hyperfocal retry before capture");
+        update(vfRect());
+        return;
+    }
+#endif
     if (!ok && m_shootAfterAf) {       // r44：按快门触发的对焦失败 → 直接拍，不再走红框/换焦段重试整个阶梯
         m_shootAfterAf = false; m_afRetry = 0; m_afShotPending = true;
         GLOG("AF failed (shoot pending) -> capture after official 100ms delay");
@@ -3810,6 +3888,16 @@ int PCamWindow::mfSharpness()
     return cnt > 0 ? (int)(sum / cnt) : -1;
 }
 
+// 2026-12-26 N8性能：取消3秒负片渐显（33ms整屏blend+平滑缩放会与预览/定稿抢CPU）；808保持原效果
+static inline bool devFadeEnabled()
+{
+#ifdef PCAM_TARGET_N8
+    return false;
+#else
+    return true;
+#endif
+}
+
 // 用按下快门瞬间的取景帧生成反转负片：进入冲洗界面立即显示（后台线程稍后用真实原片负片替换，场景一致肉眼无感）
 void PCamWindow::grabVfNeg()
 {
@@ -3900,7 +3988,7 @@ void PCamWindow::onDevSnapshot(const QByteArray &jpeg, int orient, const QString
     if (orient >= 1 && orient <= 8 && orient != 1) im = jpegOrientImage(im, orient);
     m_devSnap = im.convertToFormat(QImage::Format_RGB32);
     GLOG(QString("DEV real camera snapshot ready %1x%2 orient=%3 bytes=%4").arg(m_devSnap.width()).arg(m_devSnap.height()).arg(orient).arg(jpeg.size()));
-    if (!m_devRefine && m_devGraded.isNull() && !m_devFade && m_devFadeS == 0) {
+    if (devFadeEnabled() && !m_devRefine && m_devGraded.isNull() && !m_devFade && m_devFadeS == 0) {
         // 仪式感：用相机拍下的真实小图做3秒「真实负片→真实正片」渐显；正片目标必须套当前LUT+画面调节，才是成片所见即所得
         QImage rawSnap = m_devSnap;
         QImage pos = rawSnap;
@@ -3976,7 +4064,9 @@ void PCamWindow::onCaptured(const QString &path, int bytes, int err, int ms)
             if (m_afFallback) camSend(m_cam, CamEngine::CmdSetFocusRange, m_focus);
             m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; m_afRetargetPending = false;
             camSend(m_cam, CamEngine::CmdCancelAf);
+            #ifndef PCAM_TARGET_N8
             QTimer::singleShot(900, this, SLOT(afRelock()));
+            #endif
             m_afterShotHalf = false;
         } else m_afterShotHalf = true;
         if (err == -18 && m_fg) {   // KErrNotReady：重启后相机处于坏capture态；自动关/重开一次（与改尺寸恢复同理）
@@ -4035,7 +4125,9 @@ void PCamWindow::onCaptured(const QString &path, int bytes, int err, int ms)
         if (!m_halfDown) {
             if (m_afFallback) camSend(m_cam, CamEngine::CmdSetFocusRange, m_focus);   // v2：清状态前先恢复焦段
             m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; camSend(m_cam, CamEngine::CmdCancelAf);
+            #ifndef PCAM_TARGET_N8
             QTimer::singleShot(900, this, SLOT(afRelock()));
+            #endif
             m_afterShotHalf = false;
         } else m_afterShotHalf = true;   // v4：半按仍按住拍到 → 松键后补做拍后重确认
         refreshInfo();
@@ -4052,7 +4144,9 @@ void PCamWindow::onCaptured(const QString &path, int bytes, int err, int ms)
     if (!m_halfDown) {
         if (m_afFallback) camSend(m_cam, CamEngine::CmdSetFocusRange, m_focus);   // v2：清状态前先恢复焦段
         m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; camSend(m_cam, CamEngine::CmdCancelAf);
+        #ifndef PCAM_TARGET_N8
         QTimer::singleShot(900, this, SLOT(afRelock()));
+        #endif
         m_afterShotHalf = false;
     } else m_afterShotHalf = true;   // v4：半按仍按住拍到 → 松键后补做拍后重确认
     refreshInfo();
@@ -4131,6 +4225,9 @@ void PCamWindow::hwKey(int scan, bool down)
         if (down && camLive() && m_surf == SMain) {
             m_afterShotHalf = false;   // 新半按手势开始（此前拍到状态已由 onCaptured 设置；若在 up 时已处理则此处清零无害）
             // v4：半按也只对已选点；已锁定(2)不重跑，正在对焦(1)不打断（否则会把好锁改成中心）
+#ifdef PCAM_TARGET_N8
+            if (m_af == 2 || m_af == 3) m_af = 0;   // 2026-12-26 N8：隐式AF已停，旧锁不代表本次半按场景 → 半按重新AF
+#endif
             if (m_af == 0 || m_af == 3) startAf(m_afPt.isNull() ? vfRect().center() : m_afPt);
         } else if (!down && !m_shootAfterAf && m_camState == CamEngine::Ready) {
             if (m_af == 1 && !m_afRetargetPending) {   // 只取消“还没完成的半按尝试”；m_af==2 的成功锁保留，m_af==0/3 不动
@@ -4139,7 +4236,9 @@ void PCamWindow::hwKey(int scan, bool down)
                 m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; m_afShotPending = false; m_afRetargetPending = false;   // v47
                 if (m_afLightTmp) { m_afLightTmp = false; camSend(m_cam, CamEngine::CmdSetAfLight, afLightDesired()); }
                 update(vfRect());
+                #ifndef PCAM_TARGET_N8
                 if (m_surf == SMain) m_relockT->start();   // 同一已选点、有限一次；afRelock 只在 Idle 生效
+                #endif
             } else if (m_afterShotHalf && (m_af == 2 || m_af == 3)) {
                 // v4 P1：半按保持拍完时 onCaptured 跳过清状态；松键补做拍后重确认，避免下一张直拍旧锁
                 camSend(m_cam, CamEngine::CmdCancelAf);
@@ -4147,7 +4246,9 @@ void PCamWindow::hwKey(int scan, bool down)
                 m_af = 0; m_afRetry = 0; m_afFallback = false; m_afFallbackOk = false; m_shootAfterAf = false; m_mfOn = false; m_afShotPending = false; m_afRetargetPending = false;   // v47
                 if (m_afLightTmp) { m_afLightTmp = false; camSend(m_cam, CamEngine::CmdSetAfLight, afLightDesired()); }
                 update(vfRect());
+                #ifndef PCAM_TARGET_N8
                 if (m_surf == SMain) m_relockT->start();
+                #endif
             }
             m_afterShotHalf = false;
         }
@@ -4174,7 +4275,12 @@ void PCamWindow::openSurface(Surface s)
 {
     if (s != SMain) cancelPendingRetry();
     flushPendingSave();              // 2026-12-25：切页前落盘延迟保存的设置
-    m_inputBlockedUntil = QDateTime::currentMSecsSinceEpoch() + 600; m_touchTapHandled = true; m_touchScr = false; m_touchScrolledList = false; m_galPinching = false; m_galReanchor = false; m_galPinchTail = false; m_drag = false;   // 切页冷却防误触
+#ifdef PCAM_TARGET_N8
+    m_inputBlockedUntil = QDateTime::currentMSecsSinceEpoch() + 250;   // 2026-12-26 N8：无转场后页面立即可用，仅留250ms防误触（原600ms吞掉紧随其后的点击）
+#else
+    m_inputBlockedUntil = QDateTime::currentMSecsSinceEpoch() + 600;
+#endif
+    m_touchTapHandled = true; m_touchScr = false; m_touchScrolledList = false; m_galPinching = false; m_galReanchor = false; m_galPinchTail = false; m_drag = false;   // 切页冷却防误触
 
     GLOG(QString("SURF %1 -> %2").arg((int)m_surf).arg((int)s));
     // beta：保存中禁止离开锁定页面（返回箭头/左右切换/边缘划返/相机键/异步回调等所有切页路径统一拦截）
@@ -4209,7 +4315,9 @@ void PCamWindow::openSurface(Surface s)
         if (!backPath.isEmpty()) { m_galReopenPath = backPath; s = SGallery; GLOG(QString("LUTCOLOR cancel -> back to gallery single path=%1").arg(backPath)); }
         else GLOG("LUTCOLOR cancel with empty pick path -> stay SMain");
     }
+#ifndef PCAM_TARGET_N8
     if (m_surf == SOpt && s == SMain && m_optKind != 6) prepareOptCloseTransition();   // 2026-12-25：现有界面/交互不变，仅先拍快照，返回后做 400ms 反向转场
+#endif
     const bool wasGal = (m_surf == SGallery);
     const bool wasLut = (m_surf == SLut);
     // U9 审计修复：进素材库择图后直接取消返回 LUT、尚未选图时，结束临时快照；否则后续正常选 LUT 会在离页时被回滚。
@@ -4618,6 +4726,20 @@ void PCamWindow::nrReprocess()
     if (m_nr == 0) { m_nrReprocessAfter = false; return; }   // r84：m_nr==0 绝不重冲洗（归零走 nrRestore0 的备份恢复）
     m_restore0AfterFinal = false;                   // r84：改滑非 0 → 不再等归零那份备份
     m_restore0Pending = false;                      // r38：改滑到非 0 → 作废掛起的歸零恢復
+#ifdef PCAM_TARGET_N8
+    // 2026-12-26 N8性能：旧的全尺寸 NR 还在跑时先中止，把 CPU 让给主线程即时预览；0档定稿正在产.nr0 的情况除外（沿用下方保护）
+    if (m_devBaseCached) {
+        const bool zeroFinalNeeded = m_devFinalizing && !m_devFinalT->isActive() && m_devFinalNr == 0 && m_devFinalWantsNr0;
+        if (!zeroFinalNeeded && (m_devFinalizing || m_devFinalT->isActive())) {
+            m_lutWorker->abortJob();
+            m_devJobId++;
+            m_devFinalizing = false;
+            m_devFinalT->stop();
+            m_devOut.clear(); m_devOutNr = -1;
+            GLOG("N8: abort old full-size NR before instant preview (free CPU for UI)");
+        }
+    }
+#endif
     // r86：每一次非 0 档 NR 改动都先「用缓存的 0 档 480 预览就地套 NR」立刻换图（统一即时反馈）。
     //      必须在下面的 g_jobAbort=true 之前做 —— nrApply 也看 g_jobAbort（否则会中途 return 只剩旧图）。
     if (!m_devGraded0.isNull()) {
@@ -4813,7 +4935,7 @@ void PCamWindow::lutStage(const QString &src, int st, int jobId)
         const qint64 tnow = QDateTime::currentMSecsSinceEpoch();
         // 3秒仪式感：优先沿用相机实拍快照启动的负片→正片渐显；若尚未启动，则用真实原片负片→真实成片兜底启动
         if (m_devRefine) m_devFade = false;
-        else if (m_devFadeS == 0 && !m_devGraded.isNull()) {
+        else if (devFadeEnabled() && m_devFadeS == 0 && !m_devGraded.isNull()) {
             m_devFade = true; m_devFadeS = tnow; m_devFadeDur = 3000; m_devFadeFrom = QImage();
             if (m_anim && !m_anim->isActive()) m_anim->start();
             GLOG("DEV PREVIEW ready -> start 3s fade from actual negative");
@@ -4833,7 +4955,7 @@ void PCamWindow::onDevPreviews(const QString &src, const QImage &base, const QIm
     if (jobId != m_devJobId || !m_devBusy || src != m_devPath) return; // r28：jobId 校验，陈旧回传丢弃
     if (m_devStage == 0) {                      // r30：第一波（负片波）只更新 base/neg
         m_devBase = base; m_devNeg = neg;
-        if (!m_devRefine && !m_devFade && m_devFadeS == 0 && !neg.isNull()) {
+        if (devFadeEnabled() && !m_devRefine && !m_devFade && m_devFadeS == 0 && !neg.isNull()) {
             // 无相机快照可用时的兜底：同样用真实原片的负片→真实成片做3秒仪式感（起点是实际JPEG像素）
             m_devFade = true; m_devFadeS = QDateTime::currentMSecsSinceEpoch(); m_devFadeDur = 3000; m_devFadeFrom = QImage();
             if (m_anim && !m_anim->isActive()) m_anim->start();
@@ -4844,7 +4966,7 @@ void PCamWindow::onDevPreviews(const QString &src, const QImage &base, const QIm
     }
     m_devBase = base; m_devNeg = neg; m_devGraded = graded;
     if (m_devJobNr == 0) m_devGraded0 = graded;   // r78/r84：按 job 提交时的 nr 判 0 档（不能看当前 m_nr，拖动中已变）
-    if (!m_devRefine && !m_devFade && m_devFadeS == 0 && !graded.isNull()) {
+    if (devFadeEnabled() && !m_devRefine && !m_devFade && m_devFadeS == 0 && !graded.isNull()) {
         // 兜底：真正成片预览到达才开始3秒负片→成片渐显（起点用真实原片负片，不用取景帧）
         m_devFade = true; m_devFadeS = QDateTime::currentMSecsSinceEpoch(); m_devFadeDur = 3000; m_devFadeFrom = QImage();
         if (m_anim && !m_anim->isActive()) m_anim->start();
@@ -4862,12 +4984,19 @@ void PCamWindow::resumeVf()
     m_scaledFrame = -1;                      // r77：恢复取景器 → 丢弃旧的缩放帧缓存，下一帧一定重新取景
     m_vfDisp = QImage();
     update(vfRect());
+    #ifndef PCAM_TARGET_N8
     m_relockT->start();                                  // 取景器恢复后静默锁焦：按快门时不再现对焦（单飞定时器合并重复调度）
+    #endif
 }
 
 // 静默自动锁焦：回到拍摄界面/取景器恢复后提前对好焦，按快门直接拍摄（消除快门时二次对焦与拉风箱感）
 void PCamWindow::afRelock()
 {
+#ifdef PCAM_TARGET_N8
+    // 2026-12-26 N8性能：隐式AF仅保留相机Ready后首次（m_surf==SMain）；点按/返回取景/拍后/重选尺寸不再自动起AF。
+    // 选项页改焦段由 optTap 直接 startAf；快门对焦仍保留（shootNow）。
+    if (m_surf != SMain) return;
+#endif
     if (!m_fg) return;   // v83：后台不发起静默对焦
     if ((m_surf != SMain && m_surf != SOpt) || m_count > 0) return;   // 普通选项页内换对焦档也要真的跑 AF
     if (m_camState != CamEngine::Ready) return;
@@ -5688,9 +5817,11 @@ void PCamWindow::mouseReleaseEvent(QMouseEvent *e)
         else if (QRect(326, 1, 200, 26).contains(pt)) openOpt(6);   // 尺寸/画质 → 二级选择页
         return;
     }
+#ifndef PCAM_TARGET_N8
     if ((!m_drag || tapDist <= 16) && pt.x() < 640 && camLive()) {         // 仅点按触发对焦；小抖动仍算点按（r18）
         startAf(pt, false, true);            // 点按对焦（唯一带 1x1 ROI 的路径）：所有焦段模式均支持（在所选焦段内合焦）
     }
+#endif
 }
 
 // ================================================================ 触摸滚动（比鼠标合成事件更连续，列表滑动顺滑）
@@ -6015,7 +6146,12 @@ void PCamWindow::onAnim(){
         //       → 节流到 250ms 一帧（转圈角度按墙钟算，照样在转），把 CPU 让给 worker。
         static qint64 s_lastBusyUpd = 0;
         const qint64 nowB = QDateTime::currentMSecsSinceEpoch();
-        if (nowB - s_lastBusyUpd >= 250) { s_lastBusyUpd = nowB; update(vfRect()); }
+#ifdef PCAM_TARGET_N8
+        const qint64 busyGap = 500;   // 2026-12-26 N8：保存/冲洗转圈降为2fps，少与后台解码/NR/保存抢CPU
+#else
+        const qint64 busyGap = 250;
+#endif
+        if (nowB - s_lastBusyUpd >= busyGap) { s_lastBusyUpd = nowB; update(vfRect()); }
         return;
     }
     m_anim->stop();
@@ -6248,7 +6384,12 @@ QRect PCamWindow::drawLiveFrame(QPainter &p, bool cover, bool skipLut, bool forc
     QRect t(vf.left() + (vf.width() - w) / 2, vf.top() + (vf.height() - h) / 2, w, h);
     // 绘制时用最新帧预缩放（低延迟 + 未绘制帧不浪费 CPU）
     prescaleVf();
+#ifdef PCAM_TARGET_N8
+    const bool n8Near1to1 = (!m_vfDisp.isNull() && qAbs(m_vfDisp.width() - t.width()) <= 4 && qAbs(m_vfDisp.height() - t.height()) <= 4);
+    const QImage &src = n8Near1to1 ? m_vfDisp : src0;
+#else
     const QImage &src = (!m_vfDisp.isNull() && m_vfDisp.size() == t.size()) ? m_vfDisp : src0;
+#endif
     const bool anyAdj = (m_ev != 0 || m_wb != 0 || g16 != 65536 || adjOn);
     if (anyAdj) {
         QImage disp = src; disp.detach();
@@ -8330,7 +8471,11 @@ void PCamWindow::openOpt(int kind)
     m_openSizeAfterReady = false;
     if (m_optTrans) finishOptTransition();   // 防御：不留旧转场
     QImage transFromBg, transFromBar;
+#ifdef PCAM_TARGET_N8
+    const bool transAnimate = false;   // 2026-12-26 N8性能：去掉400ms快照转场（实测仅3–8帧、首帧可达979ms）；直接进页面
+#else
     const bool transAnimate = (kind != 6 && m_surf == SMain);   // 2026-12-25：仅左栏五按钮进选项页加 400ms OutCubic 转场；尺寸页/现有交互不变
+#endif
     if (transAnimate) captureMainTransitionLayers(transFromBg, transFromBar);
     if (m_surf == SMain) {   // v3.2：选项页也走统一 AF 清理；旧版绕过 openSurface，surf=5 的迟到结果会留下旧绿/旧锁
         if (m_af == 1) camSend(m_cam, CamEngine::CmdCancelAf);
@@ -8840,7 +8985,9 @@ void PCamWindow::optTap(const QPoint &pt)
                 if (m_camState == CamEngine::Ready) { m_openPending = true; QTimer::singleShot(10, this, SLOT(openEngineDeferred())); }   // v82
 #endif
                 openSurface(SMain);
+                #ifndef PCAM_TARGET_N8
                 QTimer::singleShot(400, this, SLOT(afRelock()));   // 同尺寸重选不会触发 Ready，也要重新 AF
+                #endif
                 return;
             }
         }
@@ -8955,7 +9102,11 @@ void PCamWindow::optTap(const QPoint &pt)
                 QTimer::singleShot(600, this, SLOT(resumeVf()));             // 600ms 后重启：AE 重新测光，ISO 效果立即呈现
             }
             dirtyAll();
+#ifdef PCAM_TARGET_N8
+            if (kickFocus) { GLOG("OPT focus range -> single AF (N8 explicit)"); startAf(vfRect().center(), false, false); }
+#else
             if (kickFocus) { GLOG("OPT focus range -> AF immediately (no 400ms wait)"); afRelock(); }
+#endif
             return;
         }
     }
