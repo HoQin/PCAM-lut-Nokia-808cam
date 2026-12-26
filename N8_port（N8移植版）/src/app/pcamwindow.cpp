@@ -6287,6 +6287,31 @@ static void drawEvHistogram(QPainter &p, const QByteArray &bins)
 }
 
 // ================================================================ drawing
+#ifdef PCAM_TARGET_N8
+// 2026-12-26 N8：主界面每帧对 m_bar(150×360) / m_rail(160×360) 两张 ARGB 透明层整幅做 SourceOver，
+// 但两层大部分像素 alpha=0（按钮外全是透明）。只在 buildBar/buildRail 时扫描一次非透明包围盒，
+// 每帧只混合盒子内像素——逐像素结果与整幅混合相同，少约 7 万像素/帧的无意义 alpha 混合。
+static QRect g_n8BarAlphaBox, g_n8RailAlphaBox;
+static QRect n8AlphaBoundingBox(const QImage &img)
+{
+    if (img.isNull()) return QRect();
+    const int w = img.width(), h = img.height();
+    int x0 = w, y0 = h, x1 = -1, y1 = -1;
+    for (int y = 0; y < h; ++y) {
+        const QRgb *ln = (const QRgb *)img.constScanLine(y);
+        for (int x = 0; x < w; ++x) {
+            if (qAlpha(ln[x]) != 0) {
+                if (x < x0) x0 = x;
+                if (x > x1) x1 = x;
+                if (y < y0) y0 = y;
+                if (y > y1) y1 = y;
+            }
+        }
+    }
+    return x1 < x0 ? QRect() : QRect(x0, y0, x1 - x0 + 1, y1 - y0 + 1);
+}
+#endif
+
 void PCamWindow::paintEvent(QPaintEvent *ev)
 {
     QPainter p(this);
@@ -6323,9 +6348,26 @@ void PCamWindow::paintEvent(QPaintEvent *ev)
                 drawOverlays(p);
             }
             if (m_barDirty) buildBar();
+#ifdef PCAM_TARGET_N8
+            if (!m_bar.isNull() && !g_n8BarAlphaBox.isEmpty()) p.drawImage(g_n8BarAlphaBox, m_bar, g_n8BarAlphaBox);
+#else
             p.drawImage(0, 0, m_bar);
+#endif
             if (m_railDirty) buildRail();
+#ifdef PCAM_TARGET_N8
+            if (!m_rail.isNull() && !g_n8RailAlphaBox.isEmpty()) p.drawImage(g_n8RailAlphaBox.translated(480, 0), m_rail, g_n8RailAlphaBox);
+            if (!m_bar.isNull() && !m_rail.isNull()) {
+                static bool s_n8LayerBoxLogged = false;
+                if (!s_n8LayerBoxLogged && !g_n8BarAlphaBox.isEmpty() && !g_n8RailAlphaBox.isEmpty()) {
+                    s_n8LayerBoxLogged = true;
+                    GLOG(QString("N8 overlay bbox bar=%1,%2 %3x%4 rail=%5,%6 %7x%8")
+                         .arg(g_n8BarAlphaBox.x()).arg(g_n8BarAlphaBox.y()).arg(g_n8BarAlphaBox.width()).arg(g_n8BarAlphaBox.height())
+                         .arg(g_n8RailAlphaBox.x()).arg(g_n8RailAlphaBox.y()).arg(g_n8RailAlphaBox.width()).arg(g_n8RailAlphaBox.height()));
+                }
+            }
+#else
             p.drawImage(480, 0, m_rail);
+#endif
         }
     }
     if (m_surf == SSettings || m_surf == SOpt || (m_surf == SMain && m_adjOpen))
@@ -6785,6 +6827,10 @@ void PCamWindow::buildBar()
         txtInkCentered(p, QRect(6, y + 21, 56, 15),      // r50 间距 −4px 保留（两行中心差 13.5px）
             QFontMetrics(fntForText(10, valBold, val)).elidedText(val, Qt::ElideRight, 50), 10, valBold, on ? QColor(0x5A, 0x45, 0x14) : kDim);
     }
+    p.end();
+#ifdef PCAM_TARGET_N8
+    g_n8BarAlphaBox = n8AlphaBoundingBox(m_bar);
+#endif
 }
 
 static QImage railLatestSquareThumb(const QString &path, int size)
@@ -6871,6 +6917,10 @@ void PCamWindow::buildRail()
     // 设置（上，与素材库原位置对调 → y=37）；按钮热区仍64×64，图标居中并向中心缩到48×48（原64的3/4）
     { const QRectF r(xSmall, 37, DSmall, DSmall);
       drawIconButton(p, r, m_pressId == 3, ":/set_icon.png", DSmall * 3 / 4); }
+    p.end();
+#ifdef PCAM_TARGET_N8
+    g_n8RailAlphaBox = n8AlphaBoundingBox(m_rail);
+#endif
 }
 
 static void header(QPainter &p, const QString &title, bool backEnabled = true, bool drawGoldLine = true)
