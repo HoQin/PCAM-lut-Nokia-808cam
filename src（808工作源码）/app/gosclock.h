@@ -17,6 +17,7 @@ public:
     GosClock() : m_t0(0), m_valid(false) {}
     void start() { m_t0 = User::NTickCount(); m_valid = true; }
     qint64 restart() { qint64 e = elapsed(); start(); return e; }
+    void invalidate() { m_valid = false; }
     bool isValid() const { return m_valid; }
     qint64 elapsed() const
     {
@@ -49,6 +50,7 @@ public:
     GosClock() : m_valid(false) {}
     void start() { m_t.start(); m_valid = true; }
     qint64 restart() { qint64 e = elapsed(); start(); return e; }
+    void invalidate() { m_valid = false; }
     bool isValid() const { return m_valid; }
     qint64 elapsed() const { return m_valid ? m_t.elapsed() : 0; }
 private:

@@ -2,6 +2,7 @@
 #ifndef SENSLEVEL_H
 #define SENSLEVEL_H
 #include <QObject>
+#include "upright.h"
 #include <sensrvdatalistener.h>
 
 class CSensrvChannel;
@@ -19,7 +20,11 @@ public:
     int rawY() const { return m_rawY; }
     int rawZ() const { return m_rawZ; }
     void start();
+signals:
+    void uiPose(int pose);
 private:
+    void closeChannel();
+    UiTilt m_uiTilt;
     void DataReceived(CSensrvChannel &aChannel, TInt aCount, TInt aDataLost);
     void DataError(CSensrvChannel &aChannel, TSensrvErrorSeverity aError);
     void GetDataListenerInterfaceL(TUid aInterfaceUid, TAny *&aInterface);
@@ -27,7 +32,7 @@ private:
     int m_angle;
     int m_orient;                                    // 当前已稳定的 EXIF 方向
     int m_candidate;                                 // 候选方向
-    qint64 m_candidateMs, m_lastMs;
+    qint64 m_candidateMs, m_axisMs, m_lastMs;
     int m_rawX, m_rawY, m_rawZ;
     CSensrvChannel *m_channel;
 };

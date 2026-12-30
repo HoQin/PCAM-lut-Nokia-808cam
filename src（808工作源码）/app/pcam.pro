@@ -21,7 +21,7 @@ symbian {
     QMAKE_CXXFLAGS += -march=armv6 -O2 -fpermissive   # r24：C++ 全部是 -Os/armv5t（此前 -O2 只加给了 CFLAGS）→ 给 C++ 也开 -O2 + armv6
     QMAKE_ELF2E32_FLAGS -= --compressionmethod bytepair
     QMAKE_ELF2E32_FLAGS += --compressionmethod inflate
-    LIBS += -lapparc -lapgrfx -lecam -lecamadvsettings -lecamusageorientation -lmediaclientaudio -limagingconfigmanager -lfbscli -lefsrv -lcone -lws32 -lbafl -lhal -lsensrvclient -lecamroi -lecamsnapshot -limageconversion -liclextjpegapi -lthumbnailmanagerqt -laknphysics
+    LIBS += -lapparc -lapgrfx -lecam -lecamadvsettings -lecamusageorientation -lmediaclientaudio -limagingconfigmanager -lfbscli -lefsrv -lcone -lws32 -lbafl -lhal -lsensrvclient -lsensrvutil -lecamroi -lecamsnapshot -limageconversion -liclextjpegapi -lthumbnailmanagerqt
     # Windows SDK 的附加头文件目录（用 EPOCROOT 环境变量定位）
     INCLUDEPATH += $$(EPOCROOT)epoc32/include/platform $$(EPOCROOT)epoc32/include/platform/mw $$(EPOCROOT)epoc32/include/mmf/common
 }

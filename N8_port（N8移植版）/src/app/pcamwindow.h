@@ -13,7 +13,9 @@
 #include <QSet>
 #include <QVector>
 #include <QElapsedTimer>
+#include <QTimer>
 #include "gosclock.h"
+#include "upright.h"
 #include "lut.h"
 #ifdef Q_OS_SYMBIAN
 class CAknPhysics;
@@ -23,10 +25,12 @@ class GalAknPhysObs;
 #define DCAM_VERSION "r125-n8"
 
 class CamEngine;
-class QTimer;
+class LutQuickJob;
 class LutWorker;
 class SettingsWriter;
 class GalDec;
+class GalleryIndex;
+class DevZoomDec;
 class SensLevel;
 
 #include <QThread>
@@ -39,10 +43,23 @@ public:
     ~PCamWindow();
     void hwKey(int scan, bool down);
     void setForeground(bool fg);
+    void observeGridPointer(int phase, int id, const QPoint &raw);
+#ifdef Q_OS_SYMBIAN
+    void noteGridWindow(int type, int subType = -1, int id = -1);
+private:
+    struct GridDelivery {
+        int total, pointer, primary, down, drag, up, other, lastType, lastSub;
+        int frames, paintMax, tickMax, releases;
+        GridDelivery() : total(0), pointer(0), primary(0), down(0), drag(0), up(0),
+            other(0), lastType(-1), lastSub(-1), frames(0), paintMax(0), tickMax(0), releases(0) {}
+    } m_gridDelivery;
+public:
+#endif
     static GosClock *startClock;
 
 protected:
     bool event(QEvent *e);              // 触摸滚动（SOpt/SLut/SGallery 顺滑滑动）
+    void customEvent(QEvent *e);
     void paintEvent(QPaintEvent *);
     void mousePressEvent(QMouseEvent *);
     void mouseMoveEvent(QMouseEvent *);
@@ -51,6 +68,9 @@ protected:
     void keyReleaseEvent(QKeyEvent *);
 
 private slots:
+    void requestUiPose(int value);
+    void applyUiPose();
+    void onUiSlideTick();
     void onTnmImageReady(QImage, void*, int, int);
     void onTnmPixmapReady(QPixmap, void*, int, int);
     void openEngine();
@@ -58,7 +78,7 @@ private slots:
     void onCamState(int);
     void onAfAttempt(int);
     void onFocusInfo(int,int);
-    void onZoomApplied(int,int);
+    void onZoomApplied(int,int,int,int);
     void onReadyInfo(const QString&,const QString&,const QString&,int,int,int,int,int,int,int,const QString&,int);
     void onErrorText(const QString&);
     void onN8Caps(int,int,int,int);
@@ -79,8 +99,11 @@ private slots:
     void onLutPickSaveDone(const QString &src, const QString &dst, bool ok, int jobId);   // beta：LUT库择图套色保存完成
     void onLutPickPrepDone(const QString &src, const QString &dst, bool ok, int jobId);   // 2026-12-23：选LUT后立即全尺寸预执行完成（temp命名）
     void onLutPickNoteTimeout();        // beta：LUT库操作提示5秒自动清除，恢复LUT名称
+    void onLutQuickTick();
     void onLutPickPrepDebounce();       // U10：选LUT后真正静置1600ms才启动全尺寸预执行
     void onLutPickSaveWatch();          // U4：择图保存看门狗（worker失联/超时解锁）
+    void onDevZoomHiTick();
+    void onDevCapsTick();
     void onDevFinalWatch();             // U7：冲图全尺寸定稿看门狗
     void retryDevDiscard();             // 取消保存时worker正读原片：等其结束后重试全部删除
     void edgeBackSwipe();               // 左缘右滑返回（鼠标/触摸列表页共用）
@@ -101,9 +124,14 @@ private slots:
     void onCancelTick();                                        // 「全部不保留」读秒
     void onKin();                                               // 惯性滚动衰减
     void onOptTransTick();                                     // 2026-12-25：选项页 400ms OutCubic 快照转场 tick
+    void onDevZoomMotion();
     void onGalZoomAnim();                                      // 2026-12-25：双击缩放动画
+    void onDiagExportFinished();
+    void commitListTap();
+    void commitPanelTap();
     void onGalTick();                                           // 素材库缩略图后台逐张解码
     void onRailDecDone();                                       // 2026-12-23：rail最新缩略图后台解码完成（不阻塞取景框返回）
+    void onGalleryIndexDone();
     void finishGalleryOpen();                                  // 图库页先画出来后再 scan/pause
     void refreshRailLatest();                                  // 延后扫描最新照片并解码入口缩略图（不挡退页首帧）
     void onLutMarq();                                           // r48：LUT 名横向循环滚动 tick
@@ -114,7 +142,6 @@ private slots:
     void onAdjPaintTick();                                      // r74：画面调节滑块 25ms 合并刷新 tick
     void onNrPaintTick();                                       // r75：质感调节滑块 25ms 合并刷新 tick
     void enterDevNow();                                         // 闪光灯闪完后立即进入冲洗界面（视觉流程提前运转）
-    void grabVfNeg();                                           // 用快门瞬间取景帧生成反转负片（进冲洗界面立即显示）
     void applyScreenBoost();                                    // r20：屏幕高亮开关生效/恢复（亮度 + 防熄屏）
     void onBoostTick();                                         // r20：高亮期间 1s 重置活动计时
 
@@ -136,6 +163,8 @@ private:
     TPoint galPhysPos() const;
     CAknPhysics *m_galPhys; GalAknPhysObs *m_galPhysObs; qint64 m_galTouchStartUs; qint64 m_inputBlockedUntil; TTime m_galPhysStartT;   // 官方CAknPhysics平移物理
 #endif
+    GosClock m_pageGuardAge;
+    int m_pageGuardSpan;   // Read only after m_pageGuardAge.start().
     // ---- state
     bool m_direct;                  // viewfinder straight to the display (ini vf=direct, default)
     CamEngine *m_cam;
@@ -147,6 +176,8 @@ private:
     int m_captureRetry;                  // 2026-12-25：KErrNotReady(-18)自动重开后的重拍状态 0=无 / 1=等Ready后重拍 / 2=自动重拍中
     QTimer *m_retryT;
     bool m_retryAwaitOpen;
+    QString m_retrySource;  // User's original capture only. Cleared on foreground loss or completion.
+    int m_retryFrameChecks;
     void cancelPendingRetry();
     bool m_closeAfterCapturePending;     // 切后台时 Capturing/CmdCapture 在途：延迟到 onCaptured 终态再关相机，避免固件取消丢片/假失败
     bool m_reopenAfterSizeChange;        // v63：切尺寸时先关后开，Closed不能清掉待开标记
@@ -155,6 +186,7 @@ private:
     QImage m_frameSnap;                  // v51：UI本地取景帧快照，取代直接引用 m_cam->frame()
     int m_framesSnap;                    // v58：UI本地帧计数（只用于取景缩放缓存去重）
     int m_hasAfSnap, m_ndAvailSnap, m_adjMaskSnap, m_capsKnownSnap;   // v59 N8专属能力
+    int m_zoomTicket; int m_zoomCorrection;
     bool m_zoomInFlight; int m_zoomSentZoom;   // v71：变焦一档在飞 + 已发原始倍率
     int m_zoomSendCount; qint64 m_zoomSendMS, m_zoomAckMaxMS;   // 同版修订：变焦手势遥测（仅松手摘要，不打高频日志）
     bool m_zoomTickLogged, m_zoomAfKeptLogged;                 // 同版修订：每次手势只记首次日志，避免GLOG同步flush拖慢变焦
@@ -188,6 +220,9 @@ private:
     int m_boostBright;              // r20：开启前读到的系统亮度（-1=未接管）；关闭/切后台时恢复
     // runtime
     int m_af;                       // 0 idle, 1 focusing, 2 locked, 3 failed
+    // No ECam id on OptimalFocus. Keep a short drain only for cancelled live attempts.
+    qint64 m_afDrainUntil, m_afTapMs;
+    bool m_afRearmPending;
     QPoint m_afPt;
     bool m_afHasPoint;              // true=m_afPt 是用户触摸点；false=无点(官方 ROI=-1,-1，不设1x1)
     bool m_shootAfterAf, m_halfDown;
@@ -201,7 +236,7 @@ private:
     int m_shutFrame;                // 0 none, 1..5 the Δ shutter frames
     QString m_msg;
     QString m_bgCaptureError;
-    qint64 m_free; int m_bat, m_batChg; int m_lastBytes;
+    int m_lastBytes;
     // LUT（软件 3D LUT 套色，参考 sony-lut-camera）
     Lut m_lut;                      // 当前加载的 LUT
     bool m_lutOn;                   // LUT 总开关
@@ -217,25 +252,69 @@ private:
     QTimer *m_lutWarmT;             // r69：静态页空闲 LUT 行预热（200ms 一行，不重绘；2026-12-25 起不在取景主界面运行）
     QTimer *m_saveDelayT;           // 2026-12-25：LUT交互后延迟落盘定时器（先出画面再写ini）
     bool m_savePending;             // 延迟设置保存待落盘
+    QThread *m_diagWriter;
     SettingsWriter *m_settingsWriter;   // 2026-12-25：设置异步写线程（QSettings同步写实测可卡~600ms）
     bool m_exiting;                     // 析构开始：设置改同步并等写线程排空，保证最后设置不丢
     QTimer *m_lutPickNoteT;         // beta：LUT库提示（已保存/失败等）5秒后自动消失
     QTimer *m_lutPickSaveWatchT;    // U4：择图保存看门狗（1s 周期）
-    qint64 m_lutPickSaveStartMs;    // U4：本次保存开始时刻
+    GosClock m_lutPickSaveClock;  // Elapsed time of the active save, independent of calendar changes.
     QTimer *m_lutPickPrepDebounceT; // U10：选 LUT 后静置预执行去抖
+    struct DevZoomHi {
+        DevZoomDec *reader;
+        QTimer *timer;
+        QImage image;
+        QString path;
+        int job, mult, requested, failed, orientation;
+        bool confirm, deferRead;
+        GosClock hold;
+        DevZoomHi() : reader(0), timer(0), job(-1), mult(0), requested(0), failed(0), orientation(1), confirm(false), deferRead(false) {}
+    } m_dh;
+    // 两个左上角提示一同向上移出。动画独立于解码与手势，能在当前像素处反向。
+    struct DevCapsSlide {
+        QTimer *timer;
+        GosClock clock;
+        int from, to;
+        DevCapsSlide() : timer(0), from(0), to(0) {}
+        int at(qint64 ms) const {
+            if (from == to || ms >= 128) return to;
+            const int left = 128 - (int)ms;
+            return (to * 16384 + (from - to) * left * left + 8192) / 16384;
+        }
+        int offset(bool hide) const {
+            const int target = hide ? 36 : 0;
+            return to == target ? at(clock.elapsed()) : target;
+        }
+        void slide(bool hide) {
+            const int target = hide ? 36 : 0;
+            if (to == target) return;
+            from = at(clock.elapsed()); to = target;
+            clock.start();
+            if (from != to) timer->start(); else timer->stop();
+        }
+        void reset() { timer->stop(); from = to = 0; }
+    } m_devCaps;
+    bool keepDevOriginal() const;
+    const QImage &devZoomImage() const;
+    QImage devZoomPixels(int &orientation) const;
+    QString devZoomSource() const;
+    void devZoomChanged();
+    void clearDevZoom();
+    bool deferDevZoomConfirm();
+    bool devZoomReading() const;
     QTimer *m_devFinalWatchT;       // U7：全尺寸定稿看门狗
     QTimer *m_devDiscardT;          // 取消保存删除重试（worker读完原片后）
     bool m_devDiscardPending;       // 正在等待worker结束后删除（用户新操作立即取消）
     bool m_discardRawDone;
     bool m_discardRequested;         // 第二轮：用户已发起“全部不保留”；清理成功前禁止离页/须继续重试
     int m_devDiscardTries;          // 2026-12-25：原片被占用时短暂自动重试次数（避免取消保存后立即删除偶发失败）
-    qint64 m_devDiscardWaitStartMs; // 2026-12-25：等待 worker 完成“全部删除”的起始墙钟（独立总超时，防线程崩溃永久卡“正在删除…”）
-    qint64 m_devFinalSubmitMs;      // U7：本次定稿提交时刻
+    GosClock m_devDiscardWaitClock;  // One elapsed deadline shared by all retries of this discard.
+    GosClock m_devFinalSubmitClock;  // Final processing or release of the previous result.
     // LUT 两栏列表：左=文件夹列，右=所选文件夹内的 LUT 列（两栏独立滑动）
     QStringList m_lutDirs;          // 文件夹相对路径列表（"" = luts 根目录）
     int m_lutFolderSel;             // 0=全部，1..=m_lutDirs 下标+1
     int m_lutFoldScroll, m_lutFoldScroll0;
     // beta：LUT 库「择图套色」自选图状态（只用于LUT库预览/另存，不改原片或正常拍照LUT选择流程）
+    QString m_lutPickInputStamp;   // 选择时记录源图大小和修改时间，防止同名替换后提交旧结果
     QString m_lutPickPath;          // 自选图片路径；空=用默认示例图
     QImage m_lutPickBase;           // 自选图片低像素预览底图（≤480宽，RGB32）
     bool m_lutPickGallery;          // 素材库当前为「择图」模式：单图右上角显示确认，不删除
@@ -266,11 +345,33 @@ private:
     QVector<QImage> m_lutFoldRows;  // 文件夹列行缓存（滚动纯 blit）
     int m_lutFoldRowsSel;
     int m_lutFoldRowsCount;  // 2026-12-23：“全部:共N个”计数变化时失效文件夹行缓存
-    QVector<QImage> m_optRows;      // 普通选项页行缓存（滚动纯 blit，滑动更顺）
+    struct WheelText {
+        QFont font;
+        QString label, number, sign;
+        QRect ink, signInk;
+    };
+    QHash<int, WheelText> m_optRows;   // 仅当前页面的字形度量。八行循环槽 × 字号，不缓存实时取景、颜色或箭头。
+    struct WheelSprite {
+        QString label;
+        QImage white;
+        int refPx, width, height, signWidth, topPad;
+    };
+    WheelSprite m_wheelSprites[8];
+    QImage m_wheelGold;
+    QString m_wheelGoldLabel;
+    struct WheelWarm {
+        int type, next;
+        bool queued;
+        WheelWarm() : type(0), next(7), queued(false) {}
+    } m_wheelWarm;
+    const QImage &wheelImage(int i);
+    void queueWheelWarm();
     int m_optRowsSel;
     // LUT 冲洗界面（拍摄后套色 + 前后对比）
     int m_jpegQ;                    // 套色输出画质：80 标准 / 90 高等 / 100 超精细
-    int m_nr;                       // r15：降噪滑块 −50..+50（>0 降噪 / <0 细节增强 / 0 关），ini "nr"
+    int m_nr;                       // 质感滑块 −50..+50（>0 细节增强 / <0 降噪 / 0 关）
+    bool m_grainEnabled;            // 正档颗粒，关闭时保留同档锐化
+    int m_devDragNr;             // 单指试滑值，只有完整的单指松手才提交到 m_nr
     int m_nrAtPress;                // 降噪滑块按下时的值（松手比较，没变不重冲洗）
     int m_nrBeforeZeroSwipe;        // 2026-12-25：从“0档预览”起手滑 NR 前的实际调整档（滑回原点/FG0 回滚时恢复，防丢档）
     bool m_devNrZeroAtPress;        // U3：NR 按下时的“生效0档”标志（值回到原位/FG0回滚时恢复）
@@ -295,13 +396,15 @@ private:
     int m_devJobNr;                 // r84：当前 job 提交时的 nr —— 判断回传预览是不是 0 档
     bool m_devPending;              // 已按快门，等存盘/闪光灯完成后进冲洗界面
     bool m_devFade;                 // 负片 → 成片 渐显进行中
-    QImage m_devVFBase;             // r30：快门瞬间 VF 帧的未反色底图（480×322 显示尺寸）→ 立刻套 LUT 作快预览渐显目标
+    void makeDevPlaceholder(int shotO);
+    QImage m_devVFBase;             // 快门时已按照片方向转正的灰阶小图
+    QSize m_devPlaceholderSize;     // 真实预览像素比例，避免按小图网格取整
     QImage m_devSnap;               // 相机拍下瞬间的实际小图（CCameraSnapshot JPEG）→ 冲图页先显示真实画面
     bool m_devRefine;               // r15：降噪滑块重冲洗（不重播负片渐显，直接换新成片）
     bool m_afFallback;              // r30：当前这次 AF 是 hyperfocal 兜底尝试
     bool m_afFallbackOk;            // r32：这次锁定来自 hyperfocal 兜底（不是点对焦成功）→ 框显示琥珀色
     bool m_devDelOutAfterSave;      // r19：预览已就绪先点确定「仅存原片」→ 成片落盘后立刻删除
-    QElapsedTimer m_devFadeStart;
+    GosClock m_devFadeStart;   // Monotonic phase, independent of wall-clock corrections.
     qint64 m_devFadeT0;            // r26：渐显起始时刻（QDateTime ms；避开 Symbian QElapsedTimer 的已知问题）
     qint64 m_devFadeS;             // r29：渐显真正开始的时刻 = max(负片第一眼+1000ms, 预览就绪时刻)
     int m_devFadeDur;               // r35：渐显时长（4500ms；stage2 交叉淡入 700ms）
@@ -334,29 +437,76 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     // LUT 预览素材（黄色小车，来自 sony-lut-camera 项目）
     QImage m_carBase;               // 原始素材图
     QImage m_lutGraded;             // 当前 LUT 套上素材后的缓存
-    struct LutMemEntry { Lut lut; qint64 size; qint64 mtime; };
-    QHash<QString, LutMemEntry> m_lutMem;   // 2026-12-25：会话内已解析LUT内存缓存（path+size+mtime校验）；重选免读盘
+    struct LutMemEntry {
+        Lut lut;
+        qint64 size, mtime, baseKey;
+        QImage graded;
+    };
+    QHash<QString, LutMemEntry> m_lutMem;   // 仅主线程读写，工作线程只持有快照
+    struct LutQuick {
+        enum After { Show, Back, Save, Pick };
+        enum View { Effect, Native, Compare };
+        LutQuickJob *job;
+        QTimer *watch;
+        GosClock age;
+        QString path, source;
+        QStringList recent;
+        unsigned serial;
+        int index, after, view;
+        bool persist;
+        LutQuick() : job(0), watch(0), serial(0), index(-1), after(Show), view(Effect), persist(false) {}
+        bool pending() const { return index >= 0; }
+    } m_lq;
+    void cancelLutQuick(bool pause = false);
+    void launchLutQuick();
+    void finishLutQuick(bool ok, bool timeout);
+    void rememberLutQuick(const LutQuickJob &job);
+    bool leaveLutQuick(Surface target);
+    void syncLutChoice(bool persist);
     // ND 滤镜（808 物理 ND）：0 自动，1 关闭，2 打开
     int m_nd;
     // 素材库（图库）
     QStringList m_galFiles;         // E:/DCIM/Pcam 下的照片
+    GalleryIndex *m_galleryIndex;
     bool m_galScanPending;          // 先显示图库页，再延后扫描/暂停取景，避免点击后卡住
     QStringList m_galPendingDel;    // 只保留本次等待解码器退出的一个请求
     QString m_galDeleteStamp;
-    GosClock m_galDeleteClock;
+    // A destructive gesture must begin and end on the same rendered photo.
+    QString m_galPaintedStamp, m_galPressStamp, m_galHiStamp, m_galFailedStamp;
+    QHash<int,QString> m_galFullStamps;
+    GosClock m_galDeleteClock, m_galRemoved;
     QString m_galReopenPath;        // beta：从LUT保存立即返回素材库时，扫描后自动打开同一张单图
     int m_galScroll;
+    // Probe once on entry, then once when the source decoder has had a chance to publish a preview.
+    struct GalleryProbe {
+        int index, pass;
+        QString path;
+        QSize viewport, target;
+        GalleryProbe() : index(-1), pass(0) {}
+    } m_galProbe;
     qint64 m_galLastScrollMs;   // 2026-12-25：最后一次素材库实际滚动时刻（惯性/刚滚动后防误开图保护窗）
     int m_galView;                  // -1 = 网格，>=0 = 全屏查看该索引
     QHash<QString, QImage> m_galThumbs; // 缩略图缓存（key=源图绝对路径；跨进出素材库保留，源文件变更/删除失效）
     QHash<QString, QString> m_galThumbStamps; // 2026-12-23：内存缩略图对应的源size+mtime证书（与磁盘key同源；scan时校验，防同名替换后旧图长期命中）
-    QStringList m_galCachePending;   // 2026-12-25：滚动期完成、待空闲补写磁盘的缩略图key
     QSet<int> m_galBad;             // 无法解码的图片索引（不再重试）
     int m_galDecIdx;                // 后台解码进度索引
     QImage m_prevBuf;               // 二级页预览增益缓冲（复用避免频繁分配）
     QImage m_optBg;                 // 选项页滚动/吸附时的已合成背景缓存（拖动只贴缓存，消除重算卡顿）
+    struct ViewHistogram {
+        bool enabled, cover;
+        int frame;
+        GosClock age;
+        QImage plot;
+        QByteArray transition;
+        ViewHistogram() : enabled(false), cover(false), frame(-1) {}
+        void clear() { plot=QImage(); frame=-1; }
+    } m_vfHist;
+    void sampleViewHistogram(const QImage &img, bool cover);
+    void drawViewHistogram(QPainter &p, bool cover);
     QByteArray m_histBins;          // 2026-12-25：EV 页直方图（128 列，每列 0..64 像素高；原生 128×72 布局）
     // 全屏大图后台解码（消除点击素材库的 2-3 拍延迟）
+    // Launch failure backoff is independent for grid, full and detail.
+    GosClock m_thumbRetry,m_fullRetry,m_detailRetry;
     GalDec *m_galDec;
     GalDec *m_thumbDec;             // 缩略图后台解码（一次一张，GUI 永不阻塞）
     bool m_galFullBusy;
@@ -369,7 +519,7 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
 
     // 素材库全屏双指缩放/单指移动
     qreal m_galZoom;                // 1.0 = fit, max 4.0
-    QTimer *m_galZoomAnimT; qreal m_galZoomAnimFrom, m_galZoomAnimTo; int m_galZoomAnimDur; QElapsedTimer m_galZoomAnimClock; QPointF m_galZoomAnimPanFrom, m_galZoomAnimPanTo;
+    QTimer *m_galZoomAnimT; qreal m_galZoomAnimFrom, m_galZoomAnimTo; int m_galZoomAnimDur; GosClock m_galZoomAnimClock; QPointF m_galZoomAnimPanFrom, m_galZoomAnimPanTo;
     qreal m_galPinchVel, m_galPinchPrevZoom; qint64 m_galPinchPrevT;   // 2026-12-25：捏合缩放速度→松手惯性
     qreal m_galFlingVX, m_galFlingVY; qint64 m_galFlingT, m_galTouchLastT; bool m_galFling;   // 审计修复：单图平移自管惯性（AKN物理坐标不匹配已停用）
     int m_galHiMult;   // 当前Hi成功档
@@ -381,6 +531,17 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     bool m_galPinchTail;             // 当前单指序列来自捏合余指 → 不当作单击
     int m_galPinchId0, m_galPinchId1; // 上轮捏合用的两触点ID：换指/加第三指后重新锚定，防跳
     int m_galZoomIdx, m_galFitW, m_galFitH;
+    // 手势复原只复用本图已解码的 fit×2，不在 UI 线程重读 JPEG。
+    struct GalFitPreview {
+        QImage image;
+        QString path;
+        int index;
+        GalFitPreview() : index(-1) {}
+        void clear() { image = QImage(); path.clear(); index = -1; }
+    } m_galFitPreview;
+    bool galFitPreviewReady() const;
+    void keepGalFitPreview();
+    void releaseGalZoomHi();
     QImage m_galHi;                 // 2400px high-res lazy decode for zoom detail
     int m_galHiIdx;
     bool m_galHiFinal;              // v37：先1600快速预览，再后台2400高质量（最终清晰度）
@@ -394,21 +555,23 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     QList<QSize> m_optSizes;        // kind==6（尺寸）时的值
     int m_optSel;
     int m_optScroll;
-    int m_optSnapTo; bool m_optSnap;             // option wheel snap animation
+    int m_optSnapFrom, m_optSnapTo; bool m_optSnap;             // option wheel snap animation
     bool m_optTapFromWheel;         // 2026-12-25：滚轮吸附/惯性应用中心项的程序化optTap，不触发“选中项单击回默认”热区
     QSize m_resChoice;              // 用户显式选择的尺寸（无效=自动最大 PureView）
     bool m_resAuto;                 // true=尺寸自动：拍照自动8MP，夜景自动5MP超采样；false=用户显式选的尺寸
     // touch
     QPoint m_press, m_last; int m_pressId; bool m_drag; int m_scroll0;
     QPoint m_touchStart, m_touchLast; bool m_touchScr;   // 触摸滚动（比鼠标合成事件更连续）
+    bool m_listTapCancelled;   // Leaving the tap slop cancels selection even if the finger returns.
     bool m_touchTapHandled;   // v1.22 r120 修订：TouchEnd 已处理点按 → 合成 mouseRelease 不重复
     bool m_touchScrolledList; // v1.22 r120 修订：本次手势真的滚动过列表才允许惯性
     // 惯性滚动（列表流畅度）
-    int m_kinSurf;                  // 惯性滚动目标：0无 1=SOpt 2=SLut 3=SGallery
+    int m_kinSurf;                  // 惯性滚动目标：0无 1=SOpt 2=SLut 3=SGallery 4=SSettings
     int m_kinSpeed, m_lastDy;       // 惯性速度（像素/16ms）与最近一次移动增量
     // r14：触摸速度采样（时间戳 → px/ms）→ 时间基惯性；取代"最后一段位移×1.5"的拍脑袋系数
     int m_tsY[8]; qint64 m_tsT[8]; int m_tsN;
     GosClock m_touchClk, m_kinClk;
+    GosClock m_setMouseMoveClk;   // 设置鼠标路径单独判断停指，不改变触摸采样时基
     qint64 m_kinAcc;
     // 构图辅助（0无 1井字 2螺旋 3黄金 4十字）
     int m_comp;
@@ -423,15 +586,21 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     bool lutSoftwareAdjust() const { return m_lutOn && m_lut.isValid() && lutApplies(); }   // LUT开启时画面调节由软件在LUT后应用，硬件下发0避免双重调节
     QRect drawLiveFrame(QPainter &p, bool cover = false, bool skipLut = false, bool forceLut = false);   // 实时取景帧绘制链（取景/画面调节面板/选项页背景共用），返回显示区
     QString lutLiveKeyFor(bool cover, const QSize &target, int g16) const;   // 2026-12-25：实时预览缓存键（帧号/源缓存键/增益/调节/LUT身份/目标尺寸）
+    void drawAdjBackdrop(QPainter &p);
     void drawAdjPanel(QPainter &p);     // 画面调节面板：实时背景（铺满） + 三条横向滑块
     // 画面调节（饱和度/对比度/锐化，档位 -7..+7，默认 0；调节优先烘焙进原片，LUT 叠加）
     int m_sat, m_contrast, m_bright;
     bool m_adjOpen;                 // 画面调节面板展开
     bool m_adjResetTap;
     bool m_pressSwallowed;          // 审计修复：冷却期内按下的手势，其释放也吞掉             // r124-N8：按下名称/数值归零后忽略抖动（防立刻被拖成 −50）
+    bool m_clickPageReady;         // 当前页面已完整绘制，允许新按下的安全操作提前响应
+    qint64 m_panelDownUntil;    // paired touch and mouse share the initial action
+    bool m_pickNeedMousePress, m_pickNeedTouchBegin, m_pickTouchHeld;
     QElapsedTimer m_adjTick;        // 换档反馈：旋钮短暂增亮
     QImage m_topPills;              // 顶部两胶囊预渲染缓存（每帧只 blit）
     QString m_topSig;
+    QImage m_otherPills, m_otherBar;
+    QString m_otherTopSig, m_otherBarKey;
     // LUT 列表行缓存：滚动时零绘制开销（只 blit）
     QVector<QImage> m_lutRows;
     int m_lutRowsSel;
@@ -439,7 +608,10 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     bool m_isoSimActive;
     QElapsedTimer m_isoClock;
     // caches
-    QImage m_rail, m_bar;
+    bool m_useShownPreview;
+    QImage m_rail, m_bar, m_barIdle;
+    QString m_barIdleKey;
+    QRect m_idleBarBox, m_otherBarBox;
     QImage m_railLatestThumb;       // 图库入口=最新拍摄时，按钮位置显示的1:1缩略图
     QString m_railLatestPath; qint64 m_railLatestMtime;
     QString m_railLatestHint;             // 最近拍摄/保留的最新jpg路径：refreshRailLatest优先用它，避免每次回主界面全目录Time排序扫描（用户日志RAIL延迟2-3秒）
@@ -447,27 +619,31 @@ QPoint m_lutLastTapPt;           // LUT库预览区双击：上一次点按位�
     bool m_railLatestNeedScan, m_railLatestRefreshPending;   // 目录扫描/缩略图解码延后到页面画出之后再跑
     GalDec *m_railDec; QString m_railLatestWantPath; qint64 m_railLatestWantMtime;   // 2026-12-23：rail最新缩略图异步解码，不再在主线程卡2.6–3.3s
     bool m_railDirty, m_barDirty;
+    int m_railPaintedPress;
+    qint64 m_railPaintedThumb;
     QTimer *m_anim, *m_countT, *m_tick, *m_msgT, *m_cancelT, *m_kinT, *m_galT, *m_boostT, *m_devFinalT;
     // 2026-12-25：保留现有界面/交互，仅加左栏选项页 400ms OutCubic 转场（预渲染快照补间）
     QTimer *m_optTransT;
     bool m_optTrans, m_optTransClosing, m_optTransPrepared, m_optTransSwallowTouch;
-    qint64 m_optTransT0;
+    GosClock m_optTransClock;
     QImage m_optTransFromBg, m_optTransToBg, m_optTransWheel, m_optTransBar;
     QRect m_optTransWheelRect, m_optTransBarRect;   // 2026-12-26：透明边裁掉后的实际绘制区（减少 808 每帧 alpha 扫描）
     int m_optTransFrames; qint64 m_optTransLastMs, m_optTransMaxGap;   // 2026-12-26：真机转场帧率日志
     QTimer *m_resumeT, *m_relockT;          // resumeVf / afRelock 单飞定时器（重复调度合并，防取景器多次重启）
     QTimer *m_fgCloseT;                     // 2026-12-23：短暂FG0宽限800ms，避免系统悬浮按钮/焦点抖动反复关开相机
 QTimer *m_afRetargetT;                   // v83：AF抢占后的排空等待单飞定时器（重排会取消旧等待，防旧singleShot提前消费新pending）
-    QTimer *m_zoomT;                        // r65：变焦 ECam 下发合并（拖动 60ms 最多一次，取最新档位）
+    QTimer *m_zoomT;                        // r65：变焦 ECam 下发合并（拖动 25ms 最多一次，取最新档位）
     QTimer *m_adjPaintT;                    // r74：画面调节滑块拖动 → 25ms 合并刷新（同变焦的跟手节流）
     QTimer *m_nrPaintT;                     // r75：冲洗页「质感调节」滑块 → 25ms 合并刷新（同变焦/画面调节）
     QTimer *m_nrPulseT;                     // r92：120ms 亮色脉冲到点补一帧（否则亮黄旋钮会残留在屏上）
     bool m_zoomUi;                          // r72：变焦模块可见（仅滑动变焦时显示）
-    bool m_zoomSwPending;                   // r72：按下在 4:3 区域内、待判定是否为竖向滑动
+    bool m_zoomSwPending;                   // r72：按下在 4:3 区域内、待判定是否沿机身短边滑动
     bool m_zoomSwApp;                       // r72：本次手势已判定为变焦滑动
     int m_resizeTries;                      // 尺寸自校正次数上限（防 open/close 死循环）
     bool m_resizeGaveUp;                   // 尺寸自校正已放弃：不再重复计数/刷日志；尺寸匹配或用户手动选尺寸时复位
     bool m_firstPaintLogged, m_readyLogged;
+    int m_lastPaintLayout, m_lastPaintPhoto;
+    bool m_repairQueued;
     bool m_triedBaseline;           // v0.1.1: the open with the stock levers failed once -> plain open (as the bridge)
     bool m_postLossRecovery;          // onLost 后的一次无降级重开恢复窗口：不消耗 baseline 重试，下一 Failed 也不降级
 
@@ -502,7 +678,6 @@ QTimer *m_afRetargetT;                   // v83：AF抢占后的排空等待单�
     void applyPhotoSettings();
     void captureKeys(bool on);
     void setMsg(const QString &s);
-    void refreshInfo();
     int afLightDesired() const;         // 辅助对焦灯目标状态（夜景+开启→常开；触摸对焦→临时开；其余关闭）
     void dirtyAll() { m_railDirty = m_barDirty = true; update(); }
     // r27：预览成片一上屏（stage2，m_devBusy=false）即可用低像素预览全交互（对比/选项/滑块/确定）；全尺寸渲染推迟到点确定
@@ -523,8 +698,8 @@ QTimer *m_afRetargetT;                   // v83：AF抢占后的排空等待单�
     void shutter();
     void shootNow();
     void captureOne();
-    bool listScroll(int surf, int dy);  // 统一列表滚动：1=SOpt 2=SLut 3=SGallery；返回是否真的滚动了
-    void startAf(const QPoint &pt, bool shootPending = false, bool fromTap = false);
+    bool listScroll(int surf, int dy);  // 统一列表滚动：1=SOpt 2=SLut 3=SGallery 4=SSettings；返回是否真的滚动了
+    void startAf(const QPoint &pt, bool shootPending = false, bool fromTap = false, bool deferredRearm = false);
     void cancelAfForZoomChange();                               // v6：变焦改了画面，正在飞的旧ROI AF立即作废（成功锁不动）
     void startMfSweep();                                        // r44：超焦兜底后 → 手动步进扫描选最优
     void mfSweepFinish();
@@ -536,7 +711,9 @@ QTimer *m_afRetargetT;                   // v83：AF抢占后的排空等待单�
     void scanLuts();                // 扫描 E:/Pcam/luts/*.cube
     bool lutApplies() const;        // LUT 是否应套用（开启 + 已加载 + 分辨率 ≤12MP）
     bool adjAvailable() const;      // r122-N8：亮度/对比度/饱和度三项均被设备支持
+    QImage lutGradedCard(const QImage &base, const Lut &lut);
     void setLut(int idx, bool persist = true);   // 选择并加载 LUT；U9：择图流程中临时选择不持久化
+    int lutHeaderAction(const QPoint &pt) const;
     void lutsTap(const QPoint &pt);
     void startLutPickSave();        // beta：LUT库「保存效果」→立即落盘已预执行结果/等待在途预执行
     void startLutPickPrep();        // 2026-12-23：选LUT后立即全尺寸套色预执行；改选时中止旧任务并清理temp
@@ -548,15 +725,90 @@ QTimer *m_afRetargetT;                   // v83：AF抢占后的排空等待单�
     void cancelLutPickHiRes();      // beta：取消/离页/保存时停掉未完成的预览底图解码
     // drawing
     void drawVf(QPainter &p);
+    UprightUi m_ui;
+    QTimer m_slideTimer;
+    struct PageSlide {
+        GosClock clock;
+        int page, frames, photo;
+        bool pending, scan, panel, side;
+        int prep, backdrop, liveCost, gap, last;
+        bool hold, baked;
+        QPoint focus;
+        int focusState;
+        bool hasFocus, railOnTop;
+        QImage image;
+        PageSlide() : page(-1), frames(0), photo(-1), pending(false), scan(false), panel(false), side(false), prep(0), backdrop(0), liveCost(0), gap(0), last(0), hold(false), baked(false), focusState(0), hasFocus(false), railOnTop(false) {}
+    } m_slide;
+    void resetUiFonts();
+    bool slideCanMove() const;
+    bool slideStatic() const;
+    void startUiSlide();
+    void stopUiSlide();
+    bool drawUiSlide(QPainter &p);
+    void drawUiPage(QPainter &p);
+    bool portrait() const { return m_ui.tall(); }
+    bool mapUiEvent(QEvent *event);
+    QPointF uiPoint(const QPointF &raw, bool begin);
+    using QWidget::update;
+    void update(const QRect &area);
+    void drawPortrait(QPainter &p);
     void drawOverlays(QPainter &p);
     void buildRail();
     void buildBar();
     void drawLuts(QPainter &p);
-    void drawDev(QPainter &p);          // LUT 冲洗界面
+    // 冲图缩放与素材库独立。MOC 只需要外层窗口的计时槽。
+    struct DevZoomGesture {
+        enum Mode { Idle, Legacy, Pan, Pinch, Shield };
+        qreal zoom, zoom0, gap, speed, target;
+        QPointF pan, pan0, anchor, last, velocity, panTarget, tap;
+        QSize fit, view;
+        bool active, nativeTouch, moved, canTap, priorLut, priorZero, priorZeroPress;
+        int mode, first, second, duration, priorNr, priorBefore, priorPress;
+        GosClock sample;
+        QElapsedTimer tapTime;
+        DevZoomGesture() : zoom(1), zoom0(1), gap(1), speed(0), target(1), view(480,360),
+            active(false), nativeTouch(false), moved(false), canTap(false), priorLut(true),
+            priorZero(false), priorZeroPress(false), mode(Idle), first(-1), second(-1),
+            duration(0), priorNr(0), priorBefore(0), priorPress(0) {}
+        struct ButtonPress {
+            int key;
+            bool valid;
+            ButtonPress() : key(0), valid(false) {}
+        } button;
+    } m_dz;
+    QTimer *m_devZoomMotionT;
+    void resetDevZoomGesture();
+    void cancelDevZoomStroke();
+    bool devZoomEvent(QEvent *e);
+    void devZoomAnimate(qreal target, int duration);
+    void devZoomRelease();
+    void devZoomPan(const QPointF &at);
+    bool devTextureAtRest() const {
+        return m_dz.zoom == qreal(1) && !m_dz.active &&
+            (m_dz.mode == DevZoomGesture::Idle || m_dz.mode == DevZoomGesture::Legacy);
+    }
+    struct DevWaitFrame {
+        QImage image;
+        int pose, job, choice;
+        qint64 base, graded, panelAt;
+        bool lut;
+        DevWaitFrame() : pose(0), job(-1), choice(-1), base(0), graded(0), panelAt(0), lut(false) {}
+    } m_waitFrame;
+    bool drawDevWaitFrame(QPainter &p);
+    void drawDev(QPainter &p, bool omitArc=false);          // LUT 冲洗界面
     void devTap(const QPoint &pt);
     void confirmDev();                   // r27：点确定 → 提交全尺寸定稿 job（lutDone 里执行选项并离开）
+    void resetGalleryOrientation(bool wasPortrait);
     void drawGallery(QPainter &p);      // 素材库
+    QTimer *m_listTapTimer;
+#include "contactstate_p.inc"
+
+    void expireGridStroke();
+    bool galleryGridEvent(QEvent *e);
+    bool deleteCooling() const { return m_galRemoved.isValid() && m_galRemoved.elapsed()<450; }
+    QImage galleryPickSource(int idx,QString &token) const;
     void galleryTap(const QPoint &pt);
+    bool deleteGalleryCurrent(const QString &dpath, const QString &stamp, bool deferred);
     void drawOpt(QPainter &p);          // 二级选项页
     void optTap(const QPoint &pt);
     void drawSettings(QPainter &p);     // 设置页（两栏）

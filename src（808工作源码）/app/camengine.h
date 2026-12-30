@@ -88,14 +88,13 @@ public:
     void setFlash(int flash);           // CCamera::TFlash: 0 off, 1 auto, 2 forced
     void setScene(int scene);           // CCamera::TExposure
     void setFocusRange(int range);      // CCameraAdvancedSettings::TFocusRange
-    void setZoom(int z);                // 0..maxDigitalZoom
+    int setZoom(int z, int *applied = 0);   // ECam status; applied=-1 if unknown
     void setJpegQuality(int q);
     void setImageAdjust(int brightness, int contrast, int saturation);   // -100..100, 0 = neutral
     void setAfLight(int mode);          // -1 leave, 0 off, 2 auto
     void setAfLock(bool on);           // v9：标准 ECam AF lock
 
-    void startAf();                     // afDone(bool) follows (or timeout)
-void startAfContinuous();           // r34：混合对焦第2步 —— AF Servo 连续对焦（同样 afDone(bool) 回报）
+    void startAf(int attempt, bool continuous = false);
     void setFocusPoint(int x, int y, int refW, int refH);   // r29：触摸对焦 ROI（可见取景区域坐标）
     void setFocusBox(int x, int y, int refW, int refH);     // 2026-12-25：仅失败重试用的对焦框同尺寸ROI
     void resetFocusPoint();             // r29：清掉 ROI → 默认对焦区域
@@ -113,7 +112,6 @@ void startAfContinuous();           // r34：混合对焦第2步 —— AF Servo
     void setFocusDistance(int d);
     int focusDistance();
 int focusMode() const;               // r44：当前 FocusMode（1 auto, 4 manual）
-    int afAttemptId() const { return m_afAttemptId; }   // v3.2：当前 AF attempt 代次（每次 start/cancel/teardown 变化）
     void setShutter(int v);             // experiments (autotest)
     void setExposureMode(int v);
     void setAeLock(int on);
@@ -124,6 +122,8 @@ int focusMode() const;               // r44：当前 FocusMode（1 auto, 4 manua
     // v0.7: viewfinder off while the camera stays reserved and prepared (merge running, nobody at the controls)
     void setVfPaused(bool on);
     bool vfPaused() const { return m_vfPaused; }
+    void uiTick() { m_uiTicks.fetchAndAddRelease(1); }
+    void focusReceived(int id) { m_focusReceived.fetchAndStoreRelease(id); }
     void frameConsumed() { m_frameNotifyPending.fetchAndStoreRelease(0); }   // v64：UI处理完一帧后允许下一帧通知
     int vfGateTrips() const { return m_gateTrips; }
 #ifndef Q_OS_SYMBIAN
@@ -136,14 +136,13 @@ int focusMode() const;               // r44：当前 FocusMode（1 auto, 4 manua
 
 signals:
     void stateChanged(int state);
-    void afAttemptChanged(int attempt);   // v53：每次 start/cancel 递增后发最新代次给UI
     void focusInfo(int focusMode, int focusDistance);   // v54：对焦结果/Ready时同步当前对焦信息给UI
-    void zoomApplied(int requested, int applied);   // v71/v73：带回请求值+实际应用值；UI按请求值清在飞，避免钳制/旧回执造成卡死
+    void zoomApplied(int requested, int applied, int status, int ticket);   // ticket 0 is a settings replay
     void readyInfo(const QString &sizes, const QString &isoRates, const QString &evSteps, int maxZoom, int flash, int wb, int scene, int focusRanges, int focusModes, int afLightSup, const QString &capSize, int vfDirect);
     void errorText(const QString &err);
     void frameReady(const QImage &frame);   // v55：帧随信号传回UI，避免跨线程读 m_frame
     void afDone(bool ok, int attemptId);   // v3.2：AF attempt 代次随结果回传，窗口校验旧代迟到结果
-    void captured(const QString &path, int bytes, int err, int ms);
+    void captured(const QString &path, int bytes, int err, int ms, const QByteArray &rawSample);
     void imageBufferReady(const QString &path, const QByteArray &jpeg);   // r33：缓冲一到（还没写盘）就通知窗口做预览
     void snapshotReady(const QByteArray &jpeg, int exifOrientation, const QString &path);   // 相机快照：拍摄瞬间的实际小图（JPEG，480×360）
 
@@ -151,13 +150,16 @@ public slots:
     void camCmd(int op, int a = 0, int b = 0, int c = 0, int d = 0, const QString &s = QString());   // v56：相机线程统一命令入口
 
 private slots:
+    void shutdownForExit();
     void onPowered(int serial);
+    void continuePrepare();
     void onOpenTimeout();
     void onAfTimeout();
     void onCaptureTimeout();
     void onWriteTimeout();               // U8：缓冲到达后写盘看门狗（60s），卡死则作废旧 serial 并重建相机
     void rebuildAfterCaptureTimeout();   // v49：45s超时后强制重建相机，隔离旧ImageBufferReady
     void afterCapture();
+    void onCaptureWriterFinished();
     void onCaptureWritten(int serial, const QString &path, int bytes, int rc, int ms);   // 后台写盘完成（带拍照代次）：置回 Ready 并恢复取景器
     void onLost(int serial);
     void onVfWatch();
@@ -175,6 +177,7 @@ private:
     void applyAll();
     bool startVf();
     void teardown(bool keepWrite = false);
+    void finishDetachedWrite();
 
     CamEnginePriv *d;
     QSize m_delivered;
@@ -194,18 +197,20 @@ private:
     QImage m_frameRing[3];                  // 三槽取景帧环：写入槽与 UI/待处理帧分离，避免 QImage::scanLine() 因共享引用逐帧 detach 深拷贝
     int m_frameWriteSlot;                   // 当前写入槽（仅相机线程；成功 emit 后轮换到下一槽）
     QAtomicInt m_frameNotifyPending;     // v64：同一时刻最多一帧排队，防UI忙时帧队列积压吃内存
+    QAtomicInt m_uiTicks, m_focusReceived;
     int m_frames;
     bool m_afPending;
+    bool m_afWaitingToStart;
     bool m_afContinuous;              // v5：本 pending 是 Continuous (CAF) 尝试；结果一到立刻发 Off
     bool m_afCafCandidate;            // v6：CAF 收到首个 err0 只算候选，静置400ms不复失才确认（防瞬时假绿）
-    int m_afAttemptId;                  // v3.2：AF attempt 代次
     int m_afPendingAttempt;             // 本 pending AF 的代次（afDone 回传用）
+    qint64 m_afRestartAfter;
     qint64 m_afStartMs;                 // 本次 startAf 时刻（过滤 cancel→新start 间的过早旧事件）
     int m_openSerial;
     int m_captureSerial;                 // 拍照代次：旧一代写盘结果作废（capture() 自增，teardown/timeout 作废旧 writer）
     int m_captureOrient;                 // 本次拍摄的 EXIF Orientation（拍摄瞬间锁定）
     QList<QPointer<CapWriter> > m_writers;   // 在途写盘线程：QPointer 防野指针，析构时 wait/delete 收尾
-    int m_vfLastFrames, m_vfRestarts;
+    int m_vfLastProgress, m_vfRestarts;
     bool m_vfStalled;                    // v47：active=1 却无帧的卡死态，禁止再同步StopViewFinder
     QString m_failWhat; int m_failErr;
     int m_nextEv; bool m_hasNextEv;

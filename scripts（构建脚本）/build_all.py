@@ -1,107 +1,167 @@
-﻿# -*- coding: utf-8 -*-
-"""Pcam 一键编译 + 打包 + 签名（含 Makefile 补丁）。可复用。"""
-import subprocess, os, sys, io, glob
+"""Build the Symbian camera from a clean staging tree outside the checkout."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
 
-SDK = r"D:\app\symbian-sdk\SymbianSR1Qt474"
-GCCE = r"D:\app\symbian-sdk\tools\gcce4"
-APP = r"C:\Users\ASUS\Documents\deepseek-harness\default-workspace\pcam-beta-r120-lut\pcam-zh\src\app"
-SIGN = r"C:\Users\ASUS\Documents\deepseek-harness\default-workspace\pcam-beta-r120-lut\build\sign"
-NOLUT = os.environ.get("PCAM_NO_BUILTIN_LUT", "") == "1"   # v1.22 r120：无内置 LUT 版用同一脚本（=1）
-OUT = r"D:\app\Pcam_v1.22-无内置.sis" if NOLUT else r"D:\app\Pcam_v1.22-内置lut版.sis"
+ROOT = Path(__file__).resolve().parents[1]
+SOURCE = ROOT / "src（808工作源码）"
+FONT_NAMES = ("XiaoMiLanTingPro.ttf", "Vision.ttf", "Vision-Bold.ttf")
 
-env = dict(os.environ)
-env["EPOCROOT"] = SDK + "\\"
-env["QTDIR"] = SDK
-env["PATH"] = ";".join([
-    GCCE + r"\bin", GCCE + r"\arm-none-symbianelf\bin", SDK + r"\bin",
-    SDK + r"\epoc32\tools", SDK + r"\epoc32\gcc\bin", env.get("PATH", "")
-])
 
-def run(cmd, cwd=APP):
-    print(">>>", cmd[:160], flush=True)
-    p = subprocess.Popen(cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-    out, _ = p.communicate()
-    txt = out.decode("utf-8", "replace")
-    # 打印关键行
-    for line in txt.splitlines():
-        if any(k in line for k in ("error:", "Error ", "fatal", "undefined", "Build", "Created", "signed", "moved", "cannot", "failed")):
-            print("   ", line.strip(), flush=True)
-    return p.returncode, txt
+def setting(name, *, directory=False):
+    raw = os.environ.get(name)
+    if not raw:
+        raise SystemExit(f"Set {name} first.")
+    path = Path(raw).resolve()
+    if not (path.is_dir() if directory else path.is_file()):
+        raise SystemExit(f"Check {name}.")
+    return path
 
-# 1) qmake
-rc, _ = run([SDK + r"\bin\qmake.exe", "-spec", "symbian-gcce",
-             "ICON=../../assets/Pcam_icon.svg", "pcam.pro", "-after", "DEPLOYMENT.display_name=P cam"])
-if rc != 0:
-    print("qmake 失败"); sys.exit(1)
 
-# 2) 补丁 Makefile（每条补丁校验命中：qmake 输出变化时及时告警，避免静默失效）
-mf = os.path.join(APP, "Makefile")
-c = io.open(mf, "r", encoding="utf-8", errors="replace").read()
-patches = [
-    ("move .\\Pcam .\\Pcam.sym", "move .\\Pcam.exe .\\Pcam.sym"),
-    (r"D:\app\symbian-sdk\SymbianSR1Qt474\bin\elf2e32_qtwrapper.exe --version . --sid",
-     r"D:\app\symbian-sdk\SymbianSR1Qt474\epoc32\tools\elf2e32.exe --sid"),
-    # 本机 cmd 对 "./" 前缀的 copy 解析异常（会把 ./Pcam 错解析到其它文件导致 "cannot be copied onto itself"），
-    # 统一换成反斜杠路径；elf2e32 的参数带 ./ 不受影响（其自解析参数，实测正常）。
-    ("copy /y ./Pcam.exe ./Pcam", "copy /y .\\Pcam.exe .\\Pcam"),
-]
-for old, new in patches:
-    if old not in c:
-        print("警告：Makefile 补丁未命中（qmake 输出已变化，需人工检查）：", old[:60], flush=True)
-    c = c.replace(old, new)
-io.open(mf, "w", encoding="utf-8", newline="").write(c)
-print("Makefile 补丁已应用", flush=True)
+def external_dir(name, default=None):
+    value = os.environ.get(name) or default
+    if not value:
+        raise SystemExit(f"Set {name} to a folder outside the checkout.")
+    path = Path(value).resolve()
+    if path == ROOT or ROOT in path.parents:
+        raise SystemExit(f"{name} must be outside the checkout.")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
 
-# 3) make（删除陈旧 Pcam.exe：防 make 失败时误把旧二进制打进去）
-stale_exe = os.path.join(APP, "Pcam.exe")
-if os.path.exists(stale_exe):
-    os.remove(stale_exe)
-rc, _ = run([SDK + r"\epoc32\tools\make.exe", "-j2"])
-if rc != 0 or not os.path.exists(os.path.join(APP, "Pcam.exe")):
-    print("make 失败 rc=", rc); sys.exit(1)
-print("Pcam.exe:", os.path.getsize(os.path.join(APP, "Pcam.exe")), "bytes", flush=True)
 
-# 4) 生成 PKG (UTF-16LE + BOM)
-pkg = ('&EN\n#{"P cam"},(0xE0DC0A03),1,22,0\n%{"\u0394OS team"}\n:"\u0394OS team"\n'
-       '[0x20022E6D],0,0,0,{"Symbian^3"}\n(0x2001E61C),4,7,4,{"Qt"}\n'
-       '"Pcam.exe"-"!:\\sys\\bin\\Pcam.exe"\n"Pcam.rsc"-"!:\\resource\\apps\\Pcam.rsc"\n'
-       '"Pcam.mif"-"!:\\resource\\apps\\Pcam.mif"\n'
-       '"Pcam_reg.rsc"-"!:\\private\\10003a3f\\import\\apps\\Pcam_reg.rsc"\n'
-       '"Pcam_icon_GOOD.svg"-"e:\\Pcam\\icon_backup\\Pcam_icon_GOOD.svg"\n'
-       '"图标说明.txt"-"e:\\Pcam\\icon_backup\\图标说明.txt"\n'
-       '""-"e:\\Pcam\\pcam.ini",FN\n')
-# 4b) 内置 LUT（36 个 .cube）→ e:\Pcam\luts\默认lut\
-_lutdir = os.path.join(APP, "builtin_luts")
-_lutn = 0
-if (not NOLUT) and os.path.isdir(_lutdir):
-    for _fn in sorted(os.listdir(_lutdir)):
-        if _fn.lower().endswith(".cube"):
-            pkg += ('"builtin_luts\\' + _fn + '"-"e:\\Pcam\\luts\\默认lut\\' + _fn + '"\n')
-            _lutn += 1
-print("内置 LUT 条目:", _lutn, flush=True)
-if (not NOLUT) and _lutn != 36:
-    print("内置 LUT 数量不对:", _lutn); sys.exit(1)
+def stage(source, work, builtin):
+    app = work / "src" / "app"
+    app.mkdir(parents=True)
+    for p in source.iterdir():
+        if p.suffix.lower() in (".cpp", ".h", ".inc", ".pro", ".qrc") and not p.name.startswith(("moc_", "qrc_")):
+            shutil.copyfile(p, app / p.name)
+    shutil.copytree(source / "icons", app / "icons")
+    assets = work / "assets"
+    assets.mkdir()
+    shutil.copyfile(SOURCE / "assets" / "Pcam_icon.svg", assets / "Pcam_icon.svg")
+    for name in ("图标说明.txt", "Pcam_icon_GOOD.svg"):
+        shutil.copyfile(source / name, app / name)
+    (app / "fonts").mkdir()
+    for name in FONT_NAMES:
+        shutil.copyfile(source / "fonts" / name, app / "fonts" / name)
+    if builtin:
+        luts = sorted((source / "builtin_luts").glob("*.cube"))
+        if len(luts) != 36:
+            raise SystemExit("Expected 36 LUTs.")
+        (app / "builtin_luts").mkdir()
+        for p in luts:
+            shutil.copyfile(p, app / "builtin_luts" / p.name)
+    return app
 
-pkg_path = os.path.join(APP, "app_zh.pkg")
-with open(pkg_path, "wb") as f:
-    f.write(b'\xff\xfe' + pkg.encode('utf-16-le'))
 
-# 5) makesis + signsis（逐步骤检查返回码；先删陈旧产物，防止旧包造成假成功）
-for stale in ("unsigned.sis", "Pcam_v1.22.sis"):
-    sp = os.path.join(APP, stale)
-    if os.path.exists(sp):
-        os.remove(sp)
-rc1, _ = run([SDK + r"\epoc32\tools\makesis.exe", "app_zh.pkg", "unsigned.sis"])
-if rc1 != 0:
-    print("makesis 失败 rc=", rc1); sys.exit(1)
-rc2, _ = run([SDK + r"\epoc32\tools\signsis.exe", "unsigned.sis", "Pcam_v1.22.sis",
-              os.path.join(SIGN, "pcam.cer"), os.path.join(SIGN, "pcam.key")])
-if rc2 != 0:
-    print("signsis 失败 rc=", rc2); sys.exit(1)
-src = os.path.join(APP, "Pcam_v1.22.sis")
-if os.path.exists(src):
-    import shutil
-    shutil.copyfile(src, OUT)
-    print("DONE ->", OUT, os.path.getsize(OUT), "bytes", "NOLUT" if NOLUT else "BUILTIN", flush=True)
-else:
-    print("打包失败：未生成 SIS"); sys.exit(1)
+def patch_makefile(app, sdk, n8, cpp):
+    path = app / "Makefile"
+    make = path.read_text(encoding="utf-8")
+    if cpp:
+        make = make.replace("\tcpp -nostdinc -undef ", f"\t{cpp} -nostdinc -undef ")
+    if not n8:
+        make = make.replace("-DQT_NO_DEBUG", "")
+    # The SDK's wrapper can be absent. Use its own elf2e32 and native Windows paths.
+    wrapper = re.escape(str(sdk / "bin" / "elf2e32_qtwrapper.exe"))
+    make, count = re.subn(wrapper + r" --version [0-9.]+ --sid",
+                          lambda _: str(sdk / "epoc32/tools/elf2e32.exe") + " --sid", make, flags=re.I)
+    if not count and "elf2e32_qtwrapper.exe" in make.lower():
+        raise SystemExit("Unexpected qmake wrapper command. Check PCAM_SDK and PCAM_QT.")
+    make = make.replace(r"move .\Pcam .\Pcam.sym", r"move .\Pcam.exe .\Pcam.sym")
+    make = make.replace("copy /y ./Pcam.exe ./Pcam", r"copy /y .\Pcam.exe .\Pcam")
+    path.write_bytes(make.encode("utf-8"))
+
+
+def package(app, title, dependency, builtin):
+    lines = [
+        "&EN", '#{"%s"},(0xE0DC0A03),1,22,0' % title, '%{"ΔOS team"}', ':"ΔOS team"',
+        '[0x20022E6D],0,0,0,{"Symbian^3"}', '(0x2001E61C),%s,{"Qt"}' % dependency,
+        r'"Pcam.exe"-"!:\sys\bin\Pcam.exe"',
+        r'"Pcam.rsc"-"!:\resource\apps\Pcam.rsc"',
+        r'"Pcam.mif"-"!:\resource\apps\Pcam.mif"',
+        r'"Pcam_reg.rsc"-"!:\private\10003a3f\import\apps\Pcam_reg.rsc"',
+        r'"Pcam_icon_GOOD.svg"-"e:\Pcam\icon_backup\Pcam_icon_GOOD.svg"',
+        r'"图标说明.txt"-"e:\Pcam\icon_backup\图标说明.txt"',
+        r'""-"e:\Pcam\pcam.ini",FN'
+    ]
+    if builtin:
+        for name in sorted(p.name for p in (app / "builtin_luts").glob("*.cube")):
+            lines.append(fr'"builtin_luts\{name}"-"e:\Pcam\luts\默认lut\{name}"')
+    for name in FONT_NAMES:
+        lines.append(fr'"fonts\{name}"-"e:\Pcam\fonts\{name}"')
+    (app / "app.pkg").write_bytes(b"\xff\xfe" + ("\n".join(lines) + "\n").encode("utf-16-le"))
+
+
+def main(device):
+    parser = argparse.ArgumentParser(description=f"Build Pcam for Nokia {device}.")
+    parser.add_argument("--both", action="store_true", help="produce both LUT configurations")
+    opt = parser.parse_args()
+    n8 = device == "N8"
+    source = ROOT / "N8_port（N8移植版）" / "src" / "app" if n8 else SOURCE / "app"
+    title, dependency = ("P cam N8", "4,7,4") if n8 else ("P cam", "4,8,1")
+    no_lut = os.environ.get("PCAM_NO_BUILTIN_LUT", "0")
+    if no_lut not in ("0", "1"):
+        raise SystemExit("PCAM_NO_BUILTIN_LUT must be 0 or 1.")
+    modes = (True, False) if opt.both else (no_lut == "0",)
+    sdk = setting("PCAM_SDK", directory=True)
+    qt = sdk if n8 else setting("PCAM_QT", directory=True)
+    gcce = setting("PCAM_GCCE", directory=True)
+    cpp = setting("PCAM_HOST_CPP") if os.environ.get("PCAM_HOST_CPP") else None
+    cert = setting("PCAM_CERT")
+    key = setting("PCAM_KEY")
+    out = external_dir("PCAM_OUT")
+    scratch = external_dir("PCAM_WORK", tempfile.gettempdir())
+    for path in (sdk, gcce, qt, cpp, scratch):
+        if path and not re.fullmatch(r"[A-Za-z]:[\\/A-Za-z0-9_.-]+", str(path)):
+            raise SystemExit("Use short, ASCII toolchain and staging paths without spaces.")
+    tools = sdk / "epoc32/tools"
+    paths = [gcce / "bin", gcce / "arm-none-symbianelf/bin", sdk / "bin", tools, sdk / "epoc32/gcc/bin"]
+    if not n8:
+        paths.insert(0, qt / "bin")
+    env = os.environ.copy()
+    for var in ("PCAM_KEY", "PCAM_CERT"):
+        env.pop(var, None)
+    env.update(EPOCROOT=str(sdk) + "\\", QTDIR=str(qt),
+               PATH=os.pathsep.join([str(p) for p in paths] + [env.get("PATH", "")]))
+    with tempfile.TemporaryDirectory(dir=scratch, prefix="pcam-") as temp:
+        env.update(TMP=temp, TEMP=temp)
+        app = stage(source, Path(temp), any(modes))
+
+        def run(tool, *args):
+            # Never log the signing command line or key location.
+            print(tool.name, flush=True)
+            signed = tool.name.lower() == "signsis.exe"
+            result = subprocess.run([str(tool), *map(str, args)], cwd=app, env=env,
+                                    stdout=subprocess.DEVNULL if signed else None,
+                                    stderr=subprocess.DEVNULL if signed else None)
+            if result.returncode:
+                raise SystemExit(f"{tool.name} failed ({result.returncode}).")
+
+        run(qt / "bin/qmake.exe", "-spec", "symbian-gcce", "ICON=../../assets/Pcam_icon.svg",
+            "pcam.pro", "-after", "DEPLOYMENT.display_name=" + title)
+        patch_makefile(app, sdk, n8, cpp)
+        run(tools / "make.exe", "-j2")
+        if not (app / "Pcam.exe").is_file():
+            raise SystemExit("No ARM executable generated.")
+        for builtin in modes:
+            package(app, title, dependency, builtin)
+            kind = "builtin" if builtin else "nolut"
+            unsigned = kind + "-unsigned.sis"
+            name = f"Pcam-{device}-{kind}.sis"
+            run(tools / "makesis.exe", "app.pkg", unsigned)
+            run(tools / "signsis.exe", unsigned, name, cert, key)
+            target = out / name
+            with tempfile.TemporaryDirectory(dir=out, prefix="sign-") as publish:
+                pending = Path(publish) / name
+                shutil.copyfile(app / name, pending)
+                os.replace(pending, target)
+            print(hashlib.sha256(target.read_bytes()).hexdigest(), name)
+
+
+if __name__ == "__main__":
+    main("808")

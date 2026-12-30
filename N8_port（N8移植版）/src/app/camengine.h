@@ -92,7 +92,7 @@ public:
     void setFlash(int flash);           // CCamera::TFlash: 0 off, 1 auto, 2 forced
     void setScene(int scene);           // CCamera::TExposure
     void setFocusRange(int range);      // CCameraAdvancedSettings::TFocusRange
-    void setZoom(int z);                // 0..maxDigitalZoom
+    int setZoom(int z, int *applied = 0);   // ECam status; applied=-1 if unknown
     void setJpegQuality(int q);
     void setImageAdjust(int brightness, int contrast, int saturation);   // -100..100, 0 = neutral
     void setAfLight(int mode);          // -1 leave, 0 off, 2 auto
@@ -140,7 +140,7 @@ signals:
     void stateChanged(int state);
     void afAttemptChanged(int attempt);   // v53：每次 start/cancel 递增后发最新代次给UI
     void focusInfo(int focusMode, int focusDistance);   // v54：对焦结果/Ready时同步当前对焦信息给UI
-    void zoomApplied(int requested, int applied);   // v71/v73：带回请求值+实际应用值；UI按请求值清在飞，避免钳制/旧回执造成卡死
+    void zoomApplied(int requested, int applied, int status, int ticket);   // ticket 0 is a settings replay
     void readyInfo(const QString &sizes, const QString &isoRates, const QString &evSteps, int maxZoom, int flash, int wb, int scene, int focusRanges, int focusModes, int afLightSup, const QString &capSize, int vfDirect);
     void errorText(const QString &err);
     void n8Caps(int hasAf, int ndAvail, int adjMask, int capsKnown);   // v59：N8专属能力快照
@@ -154,13 +154,16 @@ public slots:
     void camCmd(int op, int a = 0, int b = 0, int c = 0, int d = 0, const QString &s = QString());   // v56：相机线程统一命令入口
 
 private slots:
+    void shutdownForExit();
     void onPowered(int serial);
+    void continuePrepare();
     void onOpenTimeout();
     void onAfTimeout();
     void onCaptureTimeout();
     void onWriteTimeout();               // U8：缓冲到达后写盘看门狗（60s），卡死则作废旧 serial 并重建相机
     void rebuildAfterCaptureTimeout();   // v49：45s超时后强制重建相机，隔离旧ImageBufferReady
     void afterCapture();
+    void onCaptureWriterFinished();
     void onCaptureWritten(int serial, const QString &path, int bytes, int rc, int ms);   // 后台写盘完成（带拍照代次）：置回 Ready 并恢复取景器
     void onLost(int serial);
     void onVfWatch();
@@ -178,6 +181,7 @@ private:
     void applyAll();
     bool startVf();
     void teardown(bool keepWrite = false);
+    void finishDetachedWrite();
 
     CamEnginePriv *d;
     QSize m_delivered;
@@ -212,7 +216,7 @@ private:
     int m_captureSerial;                 // 拍照代次：旧一代写盘结果作废（capture() 自增，teardown/timeout 作废旧 writer）
     int m_captureOrient;                 // 本次拍摄的 EXIF Orientation（拍摄瞬间锁定）
     QList<QPointer<CapWriter> > m_writers;   // 在途写盘线程：QPointer 防野指针，析构时 wait/delete 收尾
-    int m_vfLastFrames, m_vfRestarts;
+    int m_vfLastProgress, m_vfRestarts;
     bool m_vfStalled;                    // v47：active=1 却无帧的卡死态，禁止再同步StopViewFinder
     QString m_failWhat; int m_failErr;
     int m_nextEv; bool m_hasNextEv;

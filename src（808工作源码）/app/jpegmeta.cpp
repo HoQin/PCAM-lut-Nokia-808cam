@@ -31,19 +31,45 @@ static inline void jmPut32(QByteArray &j, int p, quint32 v, bool le)
     else { d[0]=(uchar)((v>>24)&255); d[1]=(uchar)((v>>16)&255); d[2]=(uchar)((v>>8)&255); d[3]=(uchar)(v&255); }
 }
 
+// Keep the marker cursor across reads. Only the file path has a prefix cap;
+// an existing in-memory JPEG remains valid to the end of its own buffer.
+struct JmHeader {
+    enum { MaxBytes=262144 };
+    QByteArray data;
+    QFile *file;
+    int limit;
+    explicit JmHeader(const QByteArray &j) : data(j),file(0),limit(j.size()) {}
+    explicit JmHeader(QFile &f,int cap=MaxBytes) : file(&f),limit(cap) {}
+    bool need(int n) {
+        const int old=data.size();
+        if (n<=old) return true;
+        if (!file || n>limit) return false;
+        int goal=qMin(limit,qMax(n,old+4096));
+        if (goal==limit-1) goal=limit;
+        data.resize(goal);
+        const int got=int(file->read(data.data()+old,goal-old));
+        if (got!=goal-old) {
+            limit=old+qMax(0,got);
+            data.resize(limit);
+        }
+        return n<=data.size();
+    }
+};
+
 // find the first APP1 Exif segment; returns its 0xFF position and the TIFF payload offset/length
-static bool jmFindExif(const QByteArray &j, int *segPos, int *tpos, int *tlen)
+static bool jmFindExif(JmHeader &head, int *segPos, int *tpos, int *tlen)
 {
-    if (j.size() < 4 || (uchar)j[0] != 0xFF || (uchar)j[1] != 0xD8) return false;
+    const QByteArray &j=head.data;
+    if (!head.need(4) || (uchar)j[0] != 0xFF || (uchar)j[1] != 0xD8) return false;
     int p = 2;
-    while (p + 4 <= j.size() && (uchar)j[p] == 0xFF) {
+    while (p<=head.limit-4 && head.need(p+4) && (uchar)j[p] == 0xFF) {
         const int m = (uchar)j[p + 1];
         if (m == 0xFF) { ++p; continue; }
         if (m == 0xD8) { p += 2; continue; }
         if (m == 0xDA || m == 0xD9) break;
         if (m == 0x01 || (m >= 0xD0 && m <= 0xD7)) { p += 2; continue; }
         const int len = ((int)(uchar)j[p + 2] << 8) | (int)(uchar)j[p + 3];
-        if (len < 2 || p + 2 + len > j.size()) break;
+        if (len<2 || len>head.limit-p-2 || !head.need(p+2+len)) break;
         if (m == 0xE1 && len >= 8 && !memcmp(j.constData() + p + 4, "Exif\0\0", 6)) {
             if (segPos) *segPos = p;
             if (tpos) *tpos = p + 10;
@@ -53,6 +79,12 @@ static bool jmFindExif(const QByteArray &j, int *segPos, int *tpos, int *tlen)
         p += 2 + len;
     }
     return false;
+}
+
+static bool jmFindExif(const QByteArray &j, int *segPos, int *tpos, int *tlen)
+{
+    JmHeader head(j);
+    return jmFindExif(head,segPos,tpos,tlen);
 }
 
 // parse TIFF header (byte order, magic 42, IFD0 offset/count); validates IFD0 bounds
@@ -70,10 +102,8 @@ static bool jmTiffBase(const QByteArray &j, int tp, int tl, bool *le, int *ifd, 
     return true;
 }
 
-int jpegExifOrientation(const QByteArray &jpeg)
+static int jmOrientation(const QByteArray &jpeg,int tp,int tl)
 {
-    int seg, tp, tl;
-    if (!jmFindExif(jpeg, &seg, &tp, &tl)) return 1;
     bool le; int ifd, n;
     if (!jmTiffBase(jpeg, tp, tl, &le, &ifd, &n)) return 1;
     for (int i = 0; i < n; i++) {
@@ -89,6 +119,12 @@ int jpegExifOrientation(const QByteArray &jpeg)
         }
     }
     return 1;
+}
+
+int jpegExifOrientation(const QByteArray &jpeg)
+{
+    int tp,tl;
+    return jmFindExif(jpeg,0,&tp,&tl) ? jmOrientation(jpeg,tp,tl) : 1;
 }
 
 static QByteArray jmMinimalExif(int orientation)
@@ -267,12 +303,14 @@ bool jpegMakeExifLutNoteSegment(const QByteArray &srcExifSeg, int orientation, c
     return true;
 }
 
-QByteArray jpegExifSegmentFromFile(const QString &path)
+QByteArray jpegExifSegmentFromFile(const QString &path, int *orientation)
 {
+    if (orientation) *orientation = 1;
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return QByteArray();
     const QByteArray j = f.read(262144);
     f.close();
+    if (orientation) *orientation = jpegExifOrientation(j);
     int seg = -1, tp = -1, tl = -1;
     if (!jmFindExif(j, &seg, &tp, &tl)) return QByteArray();
     const int total = tl + 10;   // FFE1(2)+length(2)+Exif\\0\\0(6)+TIFF(tlen)
@@ -298,10 +336,162 @@ bool jpegApplyExifSegment(QByteArray &jpeg, const QByteArray &exifSeg)
 int jpegExifOrientationFile(const QString &path)
 {
     QFile f(path);
-    if (!f.open(QIODevice::ReadOnly)) return 1;
-    const QByteArray j = f.read(262144);
-    f.close();
-    return jpegExifOrientation(j);
+    // Avoid the extra 16 KiB QIODevice read-ahead. Symbian retains its
+    // normal read cache on a read-only file.
+    if (!f.open(QIODevice::ReadOnly|QIODevice::Unbuffered)) return 1;
+    JmHeader head(f);
+    int tp,tl;
+    return jmFindExif(head,0,&tp,&tl) ? jmOrientation(head.data,tp,tl) : 1;
+}
+
+// Check the two JPEG headers independently. Never let an embedded size
+// trigger an unbounded Qt allocation or follow a second APP1/scan.
+static QSize jmPreviewSize(JmHeader &head,int p,int end,int exif)
+{
+    const QByteArray &j=head.data;
+    if (end-p<4 || !head.need(p+4) || jm16(j,p,false)!=0xffd8) return QSize();
+    QSize size;
+    bool quant=false,huffman=false;
+    for (p+=2;p+4<=end;) {
+        if (!head.need(p+4) || uchar(j[p])!=255) break;
+        const int m=uchar(j[p+1]), n=jm16(j,p+2,false);
+        if (n<2 || n>end-p-2 || !head.need(p+n+2)) break;
+        // A refill may move the storage. Never retain b across a read.
+        const uchar *b=reinterpret_cast<const uchar*>(j.constData());
+        if (m==0xc0) {
+            if (size.isValid() || n!=17 || b[p+4]!=8 || b[p+9]!=3) break;
+            size=QSize(jm16(j,p+7,false),jm16(j,p+5,false));
+        } else if (m==0xda) {
+            if (size.isEmpty() || n!=12 || b[p+4]!=3 || !quant || !huffman || p+n+2>=end) break;
+            if (exif>=0) return head.need(p+n+3) ? size : QSize();
+            if (end-p-n-4<qint64(size.width())*size.height()/256) break;
+            // Qt may silently complete a truncated JPEG. Require a single
+            // entropy scan, no nested headers, and its own terminal EOI.
+            for (int i=p+n+2;i<end;++i) if (b[i]==255) {
+                if (++i==end) break;
+                if (b[i]==217 && i+1==end) return size;
+                if (b[i]!=0 && (b[i]<208 || b[i]>215)) break;
+            }
+            break;
+        } else if (m==0xdb) quant=true;
+        else if (m==0xc4) huffman=true;
+        else if (m==0xe0) {
+            if (n!=16 || memcmp(b+p+4,"JFIF\0",5)) break;
+        } else if (!(m==0xdd && n==4) && !(m==0xe1 && p==exif)) break;
+        p+=n+2;
+    }
+    return QSize();
+}
+
+static QImage jmCameraPreview(JmHeader &head,int orientation,int tp,int tl,const QSize &raw,qint64 bytes)
+{
+    const QByteArray &j=head.data;
+    int ifd,count;
+    bool le;
+    if (!jmTiffBase(j,tp,tl,&le,&ifd,&count)) return QImage();
+    if (raw.width()<1024 || raw.width()>8192 || raw.height()<640 || raw.height()>8192) return QImage();
+
+    // Camera files have IFD0 -> ExifIFD and IFD0.next -> IFD1. The LUT
+    // writer preserves the old IFD1 verbatim, even after renaming a photo.
+    int dirs[3]={ifd,0,0}, ends[3], offset=0,length=0;
+    bool make=false,model=false,iso=false,jpeg=false;
+    QSize sensor,declared;
+    for (int d=0;d<3;++d) {
+        const int pos=dirs[d];
+        if (pos<8 || pos>tl-2) return QImage();
+        count=jm16(j,tp+pos,le);
+        ends[d]=pos+6+12*count;
+        if (!count || count>128 || ends[d]>tl) return QImage();
+        for (int a=0;a<d;++a) if (pos<ends[a] && dirs[a]<ends[d]) return QImage();
+        const int next=int(jm32(j,tp+ends[d]-4,le));
+        if (!d) dirs[2]=next;
+        else if (next) return QImage();
+        quint16 tags[128];
+        for (int i=0;i<count;++i) {
+            const int e=tp+pos+2+12*i, tag=jm16(j,e,le), kind=jm16(j,e+2,le);
+            for (int k=0;k<i;++k) if (tags[k]==tag) return QImage();
+            tags[i]=quint16(tag);
+            const quint32 n=jm32(j,e+4,le), v=jm32(j,e+8,le);
+            static const uchar width[]={0,1,1,2,4,8,1,1,2,4,8,4,8};
+            if (!kind || kind>12 || !n || n>quint32(tl)) return QImage();
+            const int bytes=int(n)*width[kind];
+            if (bytes>4 && (v<8 || qint64(v)+bytes>tl)) return QImage();
+            const int val=n==1 && (kind==3 || kind==4) ? (kind==3 ? jm16(j,e+8,le) : int(v)) : -1;
+            if (tag==0x010e || (tag>=0x9c9b && tag<=0x9c9f)) return QImage();
+            if (tag==0x0112 && (kind!=3 || val!=orientation)) return QImage();
+            if (tag==0x0131 || tag==0x010f || tag==0x0110) {
+                if (d || kind!=2 || n<2 || n>64) return QImage();
+                QByteArray text=j.mid(bytes>4 ? tp+int(v) : e+8,bytes);
+                if (text.at(bytes-1)!=0) return QImage();
+                text.chop(1); text=text.trimmed().toLower();
+                if (tag==0x010f) {
+                    if (make || text!="nokia") return QImage();
+                    make=true;
+                } else if (tag==0x0110) {
+                    if (model || (text!="nokia 808 pureview" && text!="808 pureview" && text!="nokia 808")) return QImage();
+                    model=true;
+                } else {
+                    if (text.size()<5 || text.count('.')!=2 || text.startsWith('.') ||
+                        text.endsWith('.') || text.contains("..")) return QImage();
+                    for (int k=0;k<text.size();++k)
+                        if (text[k]!='.' && (text[k]<'0' || text[k]>'9')) return QImage();
+                }
+            } else if (!d && tag==0x8769) {
+                if (dirs[1] || kind!=4 || val<8) return QImage();
+                dirs[1]=val;
+            } else if (d==1 && tag==0x8827) iso=kind==3 && val>0;
+            else if (d==1 && tag==0xa002) sensor.setWidth(val);
+            else if (d==1 && tag==0xa003) sensor.setHeight(val);
+            else if (d==2 && tag==0x100) declared.setWidth(val);
+            else if (d==2 && tag==0x101) declared.setHeight(val);
+            else if (d==2 && tag==0x103) jpeg=kind==3 && val==6;
+            else if (d==2 && (tag==0x201 || tag==0x202)) {
+                int &field=tag==0x201 ? offset : length;
+                if (field || kind!=4 || val<=0 || val>tl) return QImage();
+                field=val;
+            }
+        }
+    }
+    if (!make || !model || !iso || !jpeg || sensor!=raw ||
+        offset<ends[2] || length<128 || length>tl-offset) return QImage();
+    for (int d=0;d<2;++d) if (offset<ends[d] && dirs[d]<offset+length) return QImage();
+    const QSize thumb=jmPreviewSize(head,tp+offset,tp+offset+length,-1);
+    if (thumb.width()<96 || thumb.width()>640 || thumb.height()<54 || thumb.height()>480 ||
+        (declared!=QSize() && declared!=thumb) ||
+        qAbs(thumb.width()*raw.height()-thumb.height()*raw.width())>raw.width()) return QImage();
+    // Only a verified camera candidate warrants seeking to the real EOI.
+    // Extra bytes after EOI disqualify the shortcut, never the full reader.
+    if (bytes==j.size()) {
+        if (jm16(j,j.size()-2,false)!=0xffd9) return QImage();
+    } else if (j.size()>JmHeader::MaxBytes-2 || !jpegReadEnded(*head.file,bytes)) return QImage();
+    head.file->close();
+    const QImage image=QImage::fromData(reinterpret_cast<const uchar*>(j.constData()+tp+offset),length,"JPG");
+    return image.size()==thumb ? jpegOrientImage(image,orientation) : QImage();
+}
+
+QImage jpegViewerPreview(const QString &path,int *orientation)
+{
+    if (orientation) *orientation=1;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly|QIODevice::Unbuffered)) return QImage();
+    try {
+        const qint64 bytes=f.size();
+        if (bytes<4) return QImage();
+        const int end=int(qMin<qint64>(bytes,JmHeader::MaxBytes));
+        JmHeader head(f,end);
+        int seg,tp,tl;
+        if (!jmFindExif(head,&seg,&tp,&tl)) return QImage();
+        const int o=jmOrientation(head.data,tp,tl);
+        if (orientation) *orientation=o;
+        // Only PCam capture names. In particular DCM_0001_LUT*.jpg must
+        // never show a source-camera thumbnail as a developed photograph.
+        const QString name=path.mid(qMax(path.lastIndexOf('/'),path.lastIndexOf('\\'))+1).toLower();
+        if (name.size()!=12 || !name.startsWith("dcm_") || !name.endsWith(".jpg")) return QImage();
+        for (int k=4;k<8;++k) if (name.at(k)<'0' || name.at(k)>'9') return QImage();
+        const QSize raw=jmPreviewSize(head,0,end,seg);
+        if (raw.isEmpty() || head.limit!=end || f.error()!=QFile::NoError) return QImage();
+        return jmCameraPreview(head,o,tp,tl,raw,bytes);
+    } catch (...) { return QImage(); }
 }
 
 bool jpegSetExifOrientationFile(const QString &path, int orientation)

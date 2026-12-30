@@ -4,13 +4,29 @@
 #include <QByteArray>
 #include <QString>
 #include <QImage>
+#include <QFile>
+
+// Qt 4 QFile::writeData flushes the native file before each block >16 KiB.
+// Open normally first so Symbian retains its native write-behind cache. Then
+// bypass only Qt's small buffer. The owner still must flush, close and verify
+// its temporary file before any rename. Only for sequential binary output.
+class PcamJpegFile : public QFile
+{
+public:
+    explicit PcamJpegFile(const QString &name) : QFile(name) {}
+    bool openForBlocks(QIODevice::OpenMode mode) {
+        if (!QFile::open(mode)) return false;
+        setOpenMode(openMode() | QIODevice::Unbuffered);
+        return true;
+    }
+};
 
 // 1..8 (EXIF Orientation); invalid/missing -> 1
 int jpegExifOrientation(const QByteArray &jpeg);
 bool jpegSetExifOrientation(QByteArray &jpeg, int orientation);
 int jpegExifOrientationFile(const QString &path);
 // 读取原片完整 Exif APP1 段（包含拍摄时间/曝光/ISO/机型/缩略图等）；无则空。
-QByteArray jpegExifSegmentFromFile(const QString &path);
+QByteArray jpegExifSegmentFromFile(const QString &path, int *orientation = 0);
 // 把完整 Exif APP1 段塞进已编码 JPEG（替换已有 Exif 或插在 SOI 后）。
 bool jpegApplyExifSegment(QByteArray &jpeg, const QByteArray &exifSeg);
 bool jpegSetExifOrientationFile(const QString &path, int orientation);

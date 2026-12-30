@@ -2,9 +2,10 @@
 // 同版修订：新增全局运行日志开关；关闭时不写入/不flush/不加锁，启用时照旧。
 // 2026-12-25：日志改为内存缓冲，每 200ms 或 4KB 批量写盘+flush（原每行同步flush在808上一条可卡20-70ms；
 //             一次触摸对焦十余条日志累计拖慢约200-500ms）。显式 glogFlush()/导出/正常退出/关闭日志均落盘。
-// 2026-12-26 N8：轮转/打开每一步都检查结果（原实现无论成败都把 g_logSize 清零、且重开失败后句柄已关对象仍在，
-//             之后每条日志被静默丢弃——运行日志会“假死”到用户手动切一次开关；.old 删不掉时文件还会无限增长）。
 #include "glog.h"
+#include "gosclock.h"
+#include <QThread>
+#include <QWaitCondition>
 #include <QAtomicInt>
 #include <QFile>
 #include <QDir>
@@ -16,134 +17,312 @@
 
 QString errName(int e) { return QString("error %1").arg(e); }
 
-static QMutex g_logMutex;
-static QAtomicInt g_logEnabled(1);   // 默认开；main 在启动日志前读 ini logEnabled 并调用 glogSetEnabled
+
+// 控制操作在主线程串行发起，生产者只使用 g_queueLock，磁盘 I/O 永远在其外。
+// 启动期（QApplication 之前）显式同步，glogAsync 后由写线程独占 QFile。
+static QMutex g_controlLock, g_queueLock;
+static QWaitCondition g_ready, g_ack;
+static QAtomicInt g_logEnabled(1);
+static bool g_async = false;
+static QByteArray g_queue;
+static GosClock g_firstQueued;
+static const int kLimit = 64 * 1024;
+static const int kWaitMs = 3000;
+static const int kLogBufFlushBytes = 4096;
+static const int kLogFlushIntervalMs = 200;
+static const qint64 kLogMax = 256 * 1024;
+
+// 以下文件状态仅在写线程或启动期访问。待重试缓冲与生产队列分别限长。
 static QFile *g_logFile = 0;
 static QString g_logPath;
 static qint64 g_logSize = 0;
 static QByteArray g_logBuf;
-static qint64 g_logLastFlushMs = 0;
-static const qint64 kLogMax = 256 * 1024;
-static const int kLogBufFlushBytes = 4096;
-static const qint64 kLogFlushIntervalMs = 200;
-static qint64 g_logRetryOpenMs = 0;    // 文件打不开后的下次自动重开时刻（最多每 5s 试一次，不每条日志都去撞盘）
-static qint64 g_logNextRotateMs = 0;   // 轮转失败后的下次尝试时刻（.old 删不掉时不至于每写一条就 close/remove/rename/open）
-static const qint64 kLogRetryOpenIntervalMs = 5000;
-static const qint64 kLogRotateRetryMs = 60000;
+// Single writer only. Delay retries with the monotonic tick, including across wall-clock changes.
+static GosClock g_logRetryOpen, g_logRetryRotate;
+static const qint64 kLogRetryOpenIntervalMs = 5000, kLogRotateRetryMs = 60000;
 
 bool glogEnabled() { return g_logEnabled.fetchAndAddAcquire(0) != 0; }
 
-static void glogFlushBufLocked()
+static void appendBounded(QByteArray &dst, const QByteArray &src)
 {
-    if (g_logFile && g_logFile->isOpen() && !g_logBuf.isEmpty()) {
-        const qint64 n = g_logFile->write(g_logBuf);
-        const bool flushed = g_logFile->flush();
-        if (n != (qint64)g_logBuf.size() || !flushed || g_logFile->error() != QFile::NoError) {
-            // 第二轮：写/flush 失败不能照旧清空（否则最接近故障的尾段静默丢失）；保留尾部并限长防膨胀
-            if (g_logBuf.size() > 64 * 1024) g_logBuf = g_logBuf.right(64 * 1024);
-            g_logLastFlushMs = QDateTime::currentMSecsSinceEpoch();
-            return;
-        }
+    if (src.size() >= kLimit) { dst = src.right(kLimit); return; }
+    if (dst.size() > kLimit - src.size()) {
+        // 长期坏盘优先保留诊断尾段，按块腾空，避免每行都移动 64 KB。
+        const int first = dst.indexOf('\n', qMax(kLimit / 4, src.size()) - 1);
+        if (first < 0) dst.clear(); else dst.remove(0, first + 1);
     }
-    g_logBuf.clear();
-    g_logLastFlushMs = QDateTime::currentMSecsSinceEpoch();
-}
-
-// 以追加方式打开日志文件（目录不存在则先建）。失败时释放文件对象并返回 false——
-// 不留下「对象在、句柄关」的假在线状态（那会让之后每条日志被 isOpen() 静默丢弃）。
-static bool glogOpenAppendLocked()
-{
-    if (g_logPath.isEmpty()) return false;
-    if (g_logFile && g_logFile->isOpen()) return true;
-    if (!g_logFile) {
-        QDir().mkpath(QFileInfo(g_logPath).absolutePath());
-        g_logFile = new QFile(g_logPath);
-    }
-    if (!g_logFile->open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) { delete g_logFile; g_logFile = 0; return false; }
-    g_logSize = g_logFile->size();
-    g_logLastFlushMs = QDateTime::currentMSecsSinceEpoch();
-    return true;
-}
-
-static void glogRotateLocked();
-
-void glogInit(const QString &path)
-{
-    QMutexLocker l(&g_logMutex);
-    if (g_logFile) glogFlushBufLocked();
-    g_logBuf.clear();
-    g_logPath = path;
-    if (g_logFile) { g_logFile->close(); delete g_logFile; g_logFile = 0; }
-    g_logRetryOpenMs = 0;                     // 重新初始化：立即允许打开/重试
-    g_logNextRotateMs = 0;                    // 重新初始化：清掉上一文件的轮转重试闸
-    if (!glogEnabled()) return;             // 关闭时不创建/打开文件，启动首条日志也不写
-    if (!glogOpenAppendLocked()) return;
-    if (g_logSize > kLogMax) glogRotateLocked();
-}
-
-// 轮转：pcam.log → pcam.log.old，再新开 pcam.log。逐步看结果：
-//  · 改名失败（典型：.old 被占用删不掉）→ 日志仍在原文件，继续追加并保留真实大小（不假装已清零 → 文件无限增长），
-//    60s 内不再重试，避免每写一条都 close/remove/rename/open 抖动。
-//  · 改名成功但新文件打不开（满盘/目录丢失）→ 释放文件对象，旧日志安全留在 .old；glogWrite 最多每 5s 自愈重开一次。
-static void glogRotateLocked()
-{
-    if (!g_logFile || g_logPath.isEmpty()) return;
-    glogFlushBufLocked();
-    const qint64 sizeBefore = g_logSize;
-    g_logFile->close();
-    const QString old = g_logPath + ".old";
-    QFile::remove(old);
-    const bool renamed = QFile::rename(g_logPath, old);
-    // 只有改名失败才需要 60s 重试闸；成功轮转的新文件不应被上一文件的失败闸拖住
-    g_logNextRotateMs = renamed ? 0 : QDateTime::currentMSecsSinceEpoch() + kLogRotateRetryMs;
-    if (!glogOpenAppendLocked()) return;      // 失败时已释放 g_logFile（缓冲的尾段保留，重开后写出）
-    if (!renamed) g_logSize = sizeBefore;     // 仍在写同一个文件：保留真实大小
+    dst.append(src);
 }
 
 void glogWrite(const QString &line)
 {
-    if (!glogEnabled()) return;              // 快速无锁前置检查（宏通常已在求值前短路）
-    QMutexLocker l(&g_logMutex);
-    if (!glogEnabled()) return;              // 等锁期间被关闭：不再写
-    const qint64 now = QDateTime::currentMSecsSinceEpoch();
-    if (!g_logFile) {
-        // 2026-12-26 N8：启动/轮转时打不开（盘未就绪、被占用）不再永久丢日志——最多每 5s 自愈重开一次
-        if (now < g_logRetryOpenMs) return;
-        g_logRetryOpenMs = now + kLogRetryOpenIntervalMs;
-        if (!glogOpenAppendLocked()) return;
-    }
-    if (g_logSize > kLogMax && now >= g_logNextRotateMs) glogRotateLocked();
-    if (!g_logFile || !g_logFile->isOpen()) return;
+    if (!glogEnabled()) return;
     const QByteArray b = (QDateTime::currentDateTime().toString("MM-dd hh:mm:ss.zzz ") + line + "\n").toUtf8();
-    g_logBuf.append(b);
-    g_logSize += b.size();
-    if (g_logBuf.size() >= kLogBufFlushBytes || now - g_logLastFlushMs >= kLogFlushIntervalMs) glogFlushBufLocked();
+    QMutexLocker l(&g_queueLock);
+    if (!glogEnabled()) return;
+    const int oldSize = g_queue.size();
+    if (!oldSize) g_firstQueued.start();
+    appendBounded(g_queue, b);
+    if (!oldSize || (oldSize < kLogBufFlushBytes && g_queue.size() >= kLogBufFlushBytes))
+        g_ready.wakeOne();
+}
+
+static void closeFile()
+{
+    delete g_logFile;
+    g_logFile = 0;
+}
+
+static bool openFile()
+{
+    if (g_logFile && g_logFile->isOpen()) return true;
+    if (g_logPath.isEmpty()) return false;
+    QDir().mkpath(QFileInfo(g_logPath).absolutePath());
+    if (!g_logFile) g_logFile = new QFile(g_logPath);
+    if (!g_logFile->open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        closeFile();
+        return false;
+    }
+    g_logSize = g_logFile->size();
+    return true;
+}
+
+static void rotate()
+{
+    closeFile();
+    const QString old = g_logPath + ".old";
+    if ((!QFile::exists(old) || QFile::remove(old)) && QFile::rename(g_logPath, old))
+        g_logRetryRotate = GosClock();
+    else
+        g_logRetryRotate.start();
+    if (!openFile()) g_logRetryOpen.start();
+}
+
+static bool writeBatchImpl(const QByteArray &batch, bool forceOpen)
+{
+    appendBounded(g_logBuf, batch);
+    const bool opening = !g_logFile;
+    if (opening) {
+        if (!forceOpen && g_logRetryOpen.isValid() && g_logRetryOpen.elapsed() < kLogRetryOpenIntervalMs)
+            return false;
+        if (!openFile()) { g_logRetryOpen.start(); return false; }
+    }
+    // A flush without bytes must not rotate the just-finished batch out from under an export.
+    if ((opening || !g_logBuf.isEmpty()) && g_logSize > kLogMax && (!g_logRetryRotate.isValid() || g_logRetryRotate.elapsed() >= kLogRotateRetryMs))
+        rotate();
+    if (!g_logFile || !g_logFile->isOpen()) return false;
+    const bool recovering = g_logRetryOpen.isValid();
+    g_logRetryOpen = GosClock();
+    if (g_logBuf.isEmpty()) return true;
+    const qint64 n = g_logFile->write(g_logBuf);
+    const bool flushOk = g_logFile->flush();
+    const bool ok = n == g_logBuf.size() && flushOk && g_logFile->error() == QFile::NoError;
+    if (flushOk && n > 0) {
+        g_logBuf.remove(0, int(n));
+        g_logSize += n;
+    }
+    if (!ok) {
+        // Reopen stale device handles on the writer. Preserve any unwritten suffix.
+        closeFile();
+        g_logRetryOpen.start();
+    } else if (recovering) {
+        GLOG("LOG storage recovered");
+    }
+    return ok;
+}
+
+// A log allocation or a failing QFile must not unwind through QThread::run.
+static bool writeBatch(const QByteArray &batch, bool forceOpen)
+{
+    try { return writeBatchImpl(batch,forceOpen); }
+    catch (...) {
+        // Keep the bounded tail for the next open. An exceptional partial
+        // write can duplicate a log line; never spin on a failed backend.
+        closeFile();
+        g_logRetryOpen.start();
+        return false;
+    }
+}
+
+static QByteArray takeQueue()
+{
+    QMutexLocker l(&g_queueLock);
+    const QByteArray b = g_queue;
+    g_queue.clear();
+    return b;
+}
+
+class LogWriter : public QThread
+{
+public:
+    LogWriter() : stop(false), opened(false), flushOK(false), request(0), done(0) {}
+    // 以下状态均用 g_queueLock 保护。只要写线程还在运行，主线程就不碰文件。
+    bool stop, opened, flushOK;
+    uint request, done;
+protected:
+    void run()
+    {
+        bool first = true;
+        for (;;) {
+            QByteArray batch;
+            uint ticket;
+            bool last, explicitFlush;
+            {
+                QMutexLocker l(&g_queueLock);
+                while (!first && !stop && done == request) {
+                    if (g_queue.isEmpty()) {
+                        if (!g_logBuf.isEmpty() && g_logRetryOpen.isValid()) {
+                            // Retry the bounded pending tail even if no further lines arrive.
+                            const qint64 retry = kLogRetryOpenIntervalMs - g_logRetryOpen.elapsed();
+                            if (retry <= 0) break;
+                            g_ready.wait(&g_queueLock, (unsigned long)retry);
+                        } else g_ready.wait(&g_queueLock);
+                        continue;
+                    }
+                    const qint64 left = kLogFlushIntervalMs - g_firstQueued.elapsed();
+                    if (g_queue.size() >= kLogBufFlushBytes || left <= 0) break;
+                    g_ready.wait(&g_queueLock, (unsigned long)left);
+                }
+                last = stop;
+                ticket = request;
+                explicitFlush = ticket != done;
+                batch = g_queue;
+                g_queue.clear();
+            }
+            const bool ok = writeBatch(batch, first || explicitFlush || last);
+            first = false;
+            if (last) closeFile();
+            {
+                QMutexLocker l(&g_queueLock);
+                opened = g_logFile && g_logFile->isOpen();
+                if (explicitFlush || last) { flushOK = ok; done = ticket; g_ack.wakeAll(); }
+            }
+            if (last) break;
+        }
+    }
+};
+
+static LogWriter *g_writer = 0;
+
+// 同步请求以序号确认，等待期间释放队列锁。超时后迟到的旧确认不能冒充新请求。
+static bool confirmWrite(bool openOnly)
+{
+    if (!g_writer) return writeBatch(takeQueue(), true);
+    if (QThread::currentThread() == g_writer) return false;
+    QMutexLocker l(&g_queueLock);
+    if (g_writer->stop) return false;
+    if (openOnly && g_writer->opened) return true;
+    const uint want = ++g_writer->request;
+    g_ready.wakeOne();
+    GosClock timer;
+    timer.start();
+    while (g_writer->done != want) {
+        const qint64 left = kWaitMs - timer.elapsed();
+        if (left <= 0) return false;
+        g_ack.wait(&g_queueLock, (unsigned long)left);
+    }
+    return g_writer->flushOK;
+}
+
+static bool startWriter()
+{
+    try {
+        g_writer = new LogWriter();
+        if (g_writer) g_writer->start(QThread::LowPriority);
+    } catch (...) {}
+    if (g_writer && g_writer->isRunning()) return true;
+    delete g_writer;
+    g_writer = 0;
+    return false;
+}
+
+// 返回 false 表示尚未停稳，不删除活线程。正常关闭也要汇报最后一批写入的结果。
+static bool stopWriter(bool &saved, unsigned long waitMs = kWaitMs)
+{
+    if (!g_writer) {
+        saved = g_logFile ? writeBatch(takeQueue(), false) : g_logBuf.isEmpty();
+        closeFile();
+        return true;
+    }
+    {
+        QMutexLocker l(&g_queueLock);
+        g_writer->stop = true;
+        g_ready.wakeOne();
+    }
+    if (!g_writer->wait(waitMs)) { saved = false; return false; }
+    saved = g_writer->flushOK;
+    delete g_writer;
+    g_writer = 0;
+    return true;
+}
+
+void glogInit(const QString &path)
+{
+    QMutexLocker control(&g_controlLock);
+    if (g_async) return;   // 仅用于 main 的两次启动初始化
+    if (g_logFile) writeBatch(takeQueue(), false);
+    closeFile();
+    if (g_logPath != path) {
+        g_logBuf.clear();
+        g_logRetryOpen = g_logRetryRotate = GosClock();
+    }
+    g_logPath = path;
+    if (glogEnabled()) writeBatch(takeQueue(), true);
+}
+
+void glogAsync()
+{
+    QMutexLocker control(&g_controlLock);
+    if (g_async) return;
+    g_async = true;
+    closeFile();  // 各线程独立创建和销毁 QFile，不能跨线程复用启动期句柄。
+    if (glogEnabled() && !startWriter()) g_logEnabled.fetchAndStoreRelease(0);
 }
 
 bool glogSetEnabled(bool on)
 {
+    QMutexLocker control(&g_controlLock);
     if (!on) {
         g_logEnabled.fetchAndStoreRelease(0);
-        QMutexLocker l(&g_logMutex);
-        if (g_logFile) { glogFlushBufLocked(); g_logFile->close(); delete g_logFile; g_logFile = 0; }
-        g_logBuf.clear();
-        return true;
+        bool saved;
+        return stopWriter(saved) && saved;
     }
-    g_logEnabled.fetchAndStoreRelease(1);
-    QMutexLocker l(&g_logMutex);
-    if (g_logFile) return g_logFile->isOpen();      // 已打开
-    if (g_logPath.isEmpty()) return true;           // main 在 glogInit 前先按 ini 预置开关：此时只登记 enabled，glogInit 负责打开
-    if (!glogOpenAppendLocked()) { g_logEnabled.fetchAndStoreRelease(0); return false; }   // 开启失败：不要假报 enabled，UI 可提示重试
-    if (g_logSize > kLogMax) glogRotateLocked();
-    const bool ok = g_logFile && g_logFile->isOpen();
-    if (!ok) g_logEnabled.fetchAndStoreRelease(0);
+    if (g_logPath.isEmpty()) { g_logEnabled.fetchAndStoreRelease(1); return true; }
+    // 关闭超时后需先确认旧线程已经停稳，避免并发占用同一文件。
+    if (g_writer && g_writer->stop) {
+        bool saved;
+        if (!stopWriter(saved)) return false;
+    }
+    GosClock openClock;
+    openClock.start();
+    const bool ok = (!g_async || g_writer || startWriter()) && confirmWrite(true);
+    g_logEnabled.fetchAndStoreRelease(ok ? 1 : 0);
+    if (!ok && g_writer) {
+        // 开启失败也要停止写线程。收尾只用本次开启剩余的等待时间。
+        bool saved;
+        const qint64 left = kWaitMs - openClock.elapsed();
+        stopWriter(saved, left > 0 ? (unsigned long)left : 0UL);
+    }
     return ok;
 }
 
-void glogFlush()
+bool glogFlush()
 {
-    if (!glogEnabled()) return;
-    QMutexLocker l(&g_logMutex);
-    if (g_logFile) glogFlushBufLocked();
+    QMutexLocker control(&g_controlLock);
+    if (!glogEnabled()) {
+        // 关闭曾超时：只回收已结束的线程，不能在写入途中导出或误报尾段已保存。
+        bool saved;
+        if (g_writer && !stopWriter(saved, 0)) return false;
+        QMutexLocker l(&g_queueLock);
+        return g_queue.isEmpty() && g_logBuf.isEmpty();
+    }
+    return confirmWrite(false);
 }
-void glogAsync() {}
+
+bool glogShutdown()
+{
+    QMutexLocker control(&g_controlLock);
+    g_logEnabled.fetchAndStoreRelease(0);
+    bool saved;
+    return stopWriter(saved);
+}

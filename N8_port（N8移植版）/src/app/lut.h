@@ -1,5 +1,5 @@
 // Pcam LUT 引擎：解析 .cube 3D LUT 并用「整数定点四面体插值」套色。
-// 808 为软浮点（-msoft-float），浮点插值极慢，故全程用 15 位定点 32 位整数（单周期乘法，无 64 位乘法）。
+// 808 / N8 的像素热循环使用 32 位整数，权重和 255×128，末端统一舍入。
 #ifndef LUT_H
 #define LUT_H
 
@@ -12,7 +12,7 @@ class Lut
 {
 public:
     Lut() : m_size(0) { for (int k = 0; k < 3; k++) { m_dmin[k] = 0.0f; m_dmax[k] = 1.0f; } }
-    bool load(const QString &path);       // 解析 .cube（快速 strtod，输出 16 位定点表）
+    bool load(const QString &path);       // 解析 .cube（整数解析，输出 16 位定点表）
     bool isValid() const { return m_size >= 2 && m_data.size() == m_size * m_size * m_size * 3; }
     int size() const { return m_size; }
     const void *dataKey() const { return m_data.isEmpty() ? 0 : (const void *)m_data.constData(); }   // 2026-12-25：实时预览帧缓存身份（LUT重载后地址变化即失效）

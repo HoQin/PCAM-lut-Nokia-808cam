@@ -1,6 +1,6 @@
-﻿<RCC>
+<RCC>
   <qresource prefix="/">
-    <file alias="car.jpg">icons/preview_car.jpg</file>
+    <file alias="car.jpg">icons/preview_340.jpg</file>
     <file alias="set_icon.png">icons/set_icon.png</file>
     <file alias="gallery_icon.png">icons/gallery_icon.png</file>
 <file alias="gallery_latest_frame.png">icons/gallery_latest_frame.png</file>
@@ -23,7 +23,8 @@
     <file alias="focus.wav">icons/focus.wav</file>
     <file alias="arrow_left_gray.png">icons/arrow_left_gray.png</file>
     <file alias="arrow_right_gray.png">icons/arrow_right_gray.png</file>
-    <file alias="gallery_frame.png">icons/gallery_frame.png</file>
+    <file alias="gallery_frame.png">icons/gallery_grid_196.png</file>
+    <file alias="size_labels.png">icons/size_labels.png</file>
   </qresource>
 </RCC>
 

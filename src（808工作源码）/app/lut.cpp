@@ -1,6 +1,8 @@
 // Pcam LUT 引擎实现：.cube 快速整数解析 + 整数定点四面体插值。
+#include "resources_p.h"
 #include "lut.h"
 #include <QFile>
+#include <QBuffer>
 #include <QFileInfo>
 #include <QByteArray>
 #include <cstdlib>
@@ -10,9 +12,11 @@
 #include <QDir>
 #include <cstring>
 #include <QCryptographicHash>
-#include <QDateTime>
 #include <QThreadPool>
 #include <QRunnable>
+#include <QCoreApplication>
+#include <QTimer>
+#include "gosclock.h"
 #include <QMutex>
 #ifdef Q_OS_SYMBIAN
 #include <unistd.h>
@@ -30,17 +34,22 @@ static void lutParseFloats(const char *c, const char *e, float *out, int n)
         out[k] = (float)strtod(b, 0);
     }
 }
-static void lutBuildAxis(int *axis, int nm1, float dmin, float dmax)   // r101：DOMAIN -> 15 位定点 axis 表
+static void lutBuildAxis(int *axis, int nm1, float dmin, float dmax, int stride, int axisId, bool packed)
 {
-    if (!(dmax > dmin)) { dmin = 0.0f; dmax = 1.0f; }
-    for (int i = 0; i < 256; i++) {
-        float u = ((i / 255.0f) - dmin) / (dmax - dmin);
-        if (u < 0.0f) u = 0.0f;
-        if (u > 1.0f) u = 1.0f;
-        int sc = (int)(u * nm1 * 255.0f + 0.5f);
-        int base = sc / 255;
-        int frac = ((sc - base * 255) << 15) / 255;
-        axis[i] = (base << 15) | frac;
+    // 分母 255*128：默认域下每个 8 位输入恰好落在整数坐标上。仅自定义 DOMAIN 在建轴时使用浮点。
+    const int den = 255 * 128;
+    const bool normal = (dmin == 0.0f && dmax == 1.0f) || !(dmax > dmin);
+    for (int i = 0; i < 256; ++i) {
+        int coord = i * nm1 * 128;
+        if (!normal) {
+            const double u = (i / 255.0 - dmin) / (double(dmax) - dmin);
+            coord = u <= 0.0 ? 0 : (u >= 1.0 ? nm1 * den : int(u * (nm1 * den) + 0.5));
+        }
+        // 末端用最后一个有效单元的全权重，四个顶点始终在表内。低 16 位为预乘的网格坐标。
+        const int base = qMin(nm1 - 1, coord / den);
+        const int fraction = (coord - base * den) << 16;
+        axis[i] = packed ? fraction | (axisId<<20) | (3*base*stride)
+                         : fraction | (axisId<<13) | (base*stride);
     }
 }
 
@@ -108,15 +117,44 @@ static quint32 lutCubeFixed(const char *&pp, const char *end)
     return (quint32)q;
 }
 
-// r109/U21：LUT 解析结果的二进制缓存。按源文件完整路径 SHA1 + size + mtime 失效。
-// v121 格式（76 字节头）：magic(8) n(4) dmin(12) dmax(12) size(8) mtime(8) cnt(4) pathSha1(20) + data。
-// 写入用同目录 .tmp<digits> → flush/fsync/大小复验 → .old 备份+原子替换；读时校验长度、路径哈希与字段。
+// The file timestamp may be coarse or preserved on replacement. Bind a
+// cache entry to the bytes parsed, never to a later background write.
+// Check the full small table or at most 3 KiB for a large .cube.
+static QByteArray lutSourceKey(const QString &path, QIODevice &src)
+{
+    const qint64 size = src.size();
+    if (size <= 0 || size > 8LL*1024*1024) return QByteArray();
+    QCryptographicHash key(QCryptographicHash::Sha1);
+    key.addData(path.toUtf8());
+    const bool wholeTable = size <= 3072;
+    const int length = wholeTable ? int(size) : 1024;
+    const qint64 offsets[] = { 0, (size-length)/2, size-length };
+    for (int i = 0; i < (wholeTable ? 1 : 3); ++i) {
+        if (!src.seek(offsets[i])) return QByteArray();
+        const QByteArray block = src.read(length);
+        if (block.size() != length) return QByteArray();
+        key.addData(block);
+    }
+    return key.result();
+}
+
+static QByteArray lutFileKey(const QString &path)
+{
+    QFile file(path);
+    return file.open(QIODevice::ReadOnly | QIODevice::Unbuffered) ? lutSourceKey(path,file) : QByteArray();
+}
+
+bool Lut::sourceCurrent() const
+{
+    return !m_sourceKey.isEmpty() && m_sourceKey == lutFileKey(m_path);
+}
+
+// The 76-byte header retains its layout. Older path-only keys miss once.
 static const int kLutCacheHeader = 76;
 static const char *kLutCacheMagic = "PCLUT121";
 
 static QString lutCachePath(const QString &src)
 {
-    QDir().mkpath("E:/Pcam/lutcache");
     const QByteArray h = QCryptographicHash::hash(src.toUtf8(), QCryptographicHash::Sha1).toHex();
     return QString("E:/Pcam/lutcache/%1.bin").arg(QString::fromLatin1(h));
 }
@@ -138,43 +176,34 @@ static bool lutCacheBaseName(const QString &n)
     return true;
 }
 
-// 首次访问缓存目录时的一次性清扫：恢复本程序 v121 .old、删除 .tmp<digits>/旧 .bin.tmp 与旧 magic/无效 .bin 缓存。
-// 审计收紧：只认 40位SHA1.bin 的 .old/.tmp；其它名字（即使含 .tmp/.old）不动；旧格式 .bin 仍按 magic 清理。
+// Recover interrupted publications before admitting a writer. Never probe or
+// delete unrelated .bin files here. lutCacheLoad verifies the selected entry
+// and a miss is replaced only after parsing and committing a fresh table.
 static void lutCacheSweep()
 {
-    QDir d("E:/Pcam/lutcache");
-    if (!d.exists()) return;
-    const QStringList all = d.entryList(QDir::Files);
-    int removed = 0, restored = 0;
-    for (int i = 0; i < all.size(); i++) {
-        const QString n = all[i], p = d.filePath(n), low = n.toLower();
-        if (low.endsWith(QString(".old"))) {
-            if (!lutCacheBaseName(n.left(n.length() - 4))) continue;   // 非本程序缓存备份不动
-            const QString tgt = p.left(p.length() - 4);
-            if (QFile::exists(tgt)) { if (QFile::remove(p)) removed++; }
-            else if (QFile::rename(p, tgt)) restored++;
-            continue;
+    GosClock elapsed; elapsed.start();
+    const QDir dir("E:/Pcam/lutcache");
+    const QStringList names=dir.entryList(QStringList()<<"*.bin.old"<<"*.bin.tmp*",
+                                           QDir::Files,QDir::Unsorted);
+    int removed=0, restored=0;
+    for (int i=0;i<names.size();++i) {
+        const QString name=names.at(i);
+        const QString base=name.left(44);
+        if (!lutCacheBaseName(base)) continue;
+        const QString tail=name.mid(44);
+        if (tail==".old") {
+            // If both exist, leave the backup to the normal commit path.
+            const QString target=dir.filePath(base);
+            if (!QFile::exists(target) && QFile::rename(dir.filePath(name),target)) ++restored;
+        } else if (tail==".tmp" || (tail.startsWith(".tmp") && lutCacheAllDigits(tail.mid(4)))) {
+            if (QFile::remove(dir.filePath(name))) ++removed;
         }
-        if (low.contains(QString(".tmp"))) {
-            if (low.endsWith(QString(".bin.tmp"))) { if (QFile::remove(p)) removed++; continue; }   // 旧版固定tmp
-            const int t = low.lastIndexOf(QString(".tmp"));
-            if (t > 0 && lutCacheBaseName(n.left(t)) && lutCacheAllDigits(low.mid(t + 4))) { if (QFile::remove(p)) removed++; }
-            continue;   // 不匹配的 .tmp 文件保留，不误删
-        }
-        if (!low.endsWith(QString(".bin"))) continue;
-        QFile f(p);
-        bool good = false;
-        if (f.open(QIODevice::ReadOnly)) {
-            const QByteArray h = f.read(8);
-            good = (h.size() == 8 && memcmp(h.constData(), kLutCacheMagic, 8) == 0);
-            f.close();
-        }
-        if (!good) { if (QFile::remove(p)) removed++; }   // 含旧 magic / 旧哈希名的 .bin
     }
-    if (removed || restored) GLOG(QString("LUT cache sweep removed=%1 restoredOld=%2").arg(removed).arg(restored));
+    GLOG(QString("LUT cache recovery entries=%1 removed=%2 restoredOld=%3 ms=%4")
+         .arg(names.size()).arg(removed).arg(restored).arg(elapsed.elapsed()));
 }
 
-static bool lutCacheLoad(const QString &src, int &n, float *dmin, float *dmax, QVector<quint16> &out)
+static bool lutCacheLoad(const QString &src, QByteArray &key, int &n, float *dmin, float *dmax, QVector<quint16> &out)
 {
     QFile cf(lutCachePath(src));
     if (!cf.open(QIODevice::ReadOnly)) return false;
@@ -190,12 +219,12 @@ static bool lutCacheLoad(const QString &src, int &n, float *dmin, float *dmax, Q
     memcpy(&sz, b.constData() + 36, 8);
     memcpy(&mt, b.constData() + 44, 8);
     memcpy(&cnt, b.constData() + 52, 4);
-    const QByteArray wantHash = QCryptographicHash::hash(src.toUtf8(), QCryptographicHash::Sha1);
-    if (wantHash.size() != 20 || memcmp(b.constData() + 56, wantHash.constData(), 20) != 0) return false;   // U21：路径身份校验
     const QFileInfo fi(src);
     if (!fi.isFile() || nn < 2 || nn > 65 || cnt != (quint32)nn * nn * nn * 3u) return false;
     if (sz != (qint64)fi.size() || mt != fi.lastModified().toMSecsSinceEpoch()) return false;
     if (b.size() != kLutCacheHeader + (int)cnt * 2) return false;
+    key = lutFileKey(src);
+    if (key.size() != 20 || memcmp(b.constData()+56,key.constData(),20) != 0) return false;
     for (int k = 0; k < 3; k++) {   // v39：缓存 domain 和文本路径同样复验，防坏缓存 NaN/负轴越界
         const float a = dmin[k], bmax = dmax[k];
         if (!((a == a) && (a < 1e30f) && (a > -1e30f)) || !((bmax == bmax) && (bmax < 1e30f) && (bmax > -1e30f)) || !(bmax > a)) {
@@ -208,15 +237,22 @@ static bool lutCacheLoad(const QString &src, int &n, float *dmin, float *dmax, Q
     return true;
 }
 
-static void lutCacheSave(const QString &src, int n, const float *dmin, const float *dmax, const QVector<quint16> &data)
+// 首次清扫与首批后台快选不能同时读写 .tmp/.old。后续读取不持有写盘锁。
+static QMutex g_lutSweepLock;
+static QMutex g_lutTimerInit;
+static QAtomicInt g_lutWriting(0);
+static bool lutSourceMatches(const QString &src, qint64 bytes, qint64 stamp)
 {
-    const QFileInfo fi(src);
-    if (!fi.isFile() || data.isEmpty()) return;
+    const QFileInfo current(src);
+    return current.isFile() && current.size() == bytes && current.lastModified().toMSecsSinceEpoch() == stamp;
+}
+
+static void lutCacheSave(const QString &src, const QByteArray &srcHash, qint64 sz, qint64 mt, int n, const float *dmin, const float *dmax, const QVector<quint16> &data)
+{
+    // 只写读取当时的源版本。后台开始前若被同名替换，旧表绝不能套上新文件的元数据。
+    if (data.isEmpty() || !lutSourceMatches(src, sz, mt)) return;
     const quint32 nn = (quint32)n, cnt = (quint32)data.size();
     if (cnt != nn * nn * nn * 3u) return;
-    const qint64 sz = (qint64)fi.size();
-    const qint64 mt = fi.lastModified().toMSecsSinceEpoch();
-    const QByteArray srcHash = QCryptographicHash::hash(src.toUtf8(), QCryptographicHash::Sha1);
     if (srcHash.size() != 20) return;
     QByteArray b;
     b.resize(kLutCacheHeader + data.size() * 2);
@@ -229,6 +265,7 @@ static void lutCacheSave(const QString &src, int n, const float *dmin, const flo
     memcpy(b.data() + 52, &cnt, 4);
     memcpy(b.data() + 56, srcHash.constData(), 20);
     memcpy(b.data() + kLutCacheHeader, data.constData(), data.size() * 2);
+    if (!QDir().mkpath("E:/Pcam/lutcache")) return;
     const QString cp = lutCachePath(src);
     const QString tp = cp + QString(".tmp%1").arg(QDateTime::currentMSecsSinceEpoch());
     const QString old = cp + ".old";
@@ -239,12 +276,13 @@ static void lutCacheSave(const QString &src, int n, const float *dmin, const flo
         const bool flushed = f.flush();   // 根因修复：Symbian QFile::flush() 已调用 RFile::Flush()；handle()==-1，不再调用无效 POSIX fsync
         const bool ioErr = (w != b.size()) || !flushed || (f.error() != QFile::NoError);
         f.close();
-        if (ioErr || QFileInfo(tp).size() != b.size()) {   // U21：写失败/短写/未同步 → 清 tmp，绝不覆盖旧缓存
+        if (ioErr || f.error() != QFile::NoError || QFileInfo(tp).size() != b.size()) {   // U21：写失败/短写/未同步 → 清 tmp，绝不覆盖旧缓存
             GLOG(QString("LUT cache save write/sync FAIL tmp=%1 wrote=%2/%3 flush=%4 err=%5").arg(tp).arg(w).arg(b.size()).arg(flushed ? 1 : 0).arg((int)f.error()));
             QFile::remove(tp);
             return;
         }
     }
+    if (!lutSourceMatches(src, sz, mt)) { QFile::remove(tp); return; }
     const bool cpExists = QFile::exists(cp);
     // 审计修复：只有当前 cp 存在时才删除被遮蔽的旧 .old；cp 缺失而 .old 是最后可用缓存时保留，等新 tmp 成功后再清。
     if (cpExists && QFile::exists(old) && !QFile::remove(old)) { GLOG(QString("LUT cache save stale .old remove FAIL %1").arg(old)); QFile::remove(tp); return; }
@@ -266,23 +304,106 @@ static void lutCacheSave(const QString &src, int n, const float *dmin, const flo
     QFile::remove(tp);
 }
 
-// 2026-12-25：首次解析的 .cube 缓存写回（215KB）在 808 实测可阻塞 UI 200-800ms（日志选LUT load=1001ms 内含）。
-// 改为抛到全局线程池低开销后台串行写；tmp+原子改名逻辑不变，后台写失败仅丢缓存不影响当前LUT。
+// Cache publication is optional. An event-loop timer owns a short queue of
+// implicitly shared tables. Never sleep in the pool or hold a lock during I/O.
+struct PendingLut {
+    QString src, title;
+    QByteArray key;
+    qint64 bytes, stamp;
+    int n;
+    float lo[3], hi[3];
+    QVector<quint16> data;
+};
 class LutCacheSaveTask : public QRunnable
 {
 public:
-    LutCacheSaveTask(const QString &src, int n, const float *dmin, const float *dmax, const QVector<quint16> &data)
-        : m_src(src), m_n(n), m_data(data) { for (int k = 0; k < 3; k++) { m_dmin[k] = dmin[k]; m_dmax[k] = dmax[k]; } }
+    explicit LutCacheSaveTask(const PendingLut &entry) : permit(PcamResources::Table), m_entry(entry) {}
+    bool granted() const { return permit.granted(); }
     void run() {
-        static QMutex s_writeMu;
-        QMutexLocker l(&s_writeMu);
-        const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
-        lutCacheSave(m_src, m_n, m_dmin, m_dmax, m_data);
-        GLOG(QString("LUT cache save async done %1 ms=%2").arg(QFileInfo(m_src).baseName()).arg(QDateTime::currentMSecsSinceEpoch() - t0));
+        try {
+            const PendingLut &e=m_entry;
+            const qint64 t0=QDateTime::currentMSecsSinceEpoch();
+            lutCacheSave(e.src,e.key,e.bytes,e.stamp,e.n,e.lo,e.hi,e.data);
+            GLOG(QString("LUT cache save async done %1 ms=%2").arg(QFileInfo(e.src).baseName()).arg(QDateTime::currentMSecsSinceEpoch()-t0));
+        } catch (...) {} // A cache allocation failure never invalidates the selected table.
+        g_lutWriting.fetchAndStoreRelease(0);
     }
 private:
-    QString m_src; int m_n; float m_dmin[3], m_dmax[3]; QVector<quint16> m_data;
+    PcamResources::Storage permit;
+    PendingLut m_entry;
 };
+
+class LutCacheIdle : public QTimer
+{
+public:
+    LutCacheIdle() : m_armed(false) {
+        setInterval(QuietMs);
+        QCoreApplication *app=QCoreApplication::instance();
+        moveToThread(app->thread());
+        // Disarm on the main thread before its event dispatcher shuts down.
+        connect(app,SIGNAL(aboutToQuit()),this,SLOT(stop()),Qt::DirectConnection);
+    }
+    bool touch(const QString &path, PendingLut &hit) {
+        QMutexLocker lock(&m_lock);
+        m_last.start();
+        for (int i=m_pending.size()-1;i>=0;--i) {
+            if (m_pending.at(i).src==path) {
+                hit=m_pending.at(i);
+                if (i!=m_pending.size()-1) m_pending.move(i,m_pending.size()-1);
+                return true;
+            }
+        }
+        return false;
+    }
+    void defer(const QString &path,const QString &title,const QByteArray &key,qint64 bytes,qint64 stamp,int n,
+               const float *lo,const float *hi,const QVector<quint16> &data) {
+        PendingLut e;
+        e.src=path; e.title=title; e.key=key; e.bytes=bytes; e.stamp=stamp; e.n=n; e.data=data;
+        memcpy(e.lo,lo,sizeof(e.lo)); memcpy(e.hi,hi,sizeof(e.hi));
+        QMutexLocker lock(&m_lock);
+        m_last.start();
+        int words=e.data.size();
+        for (int i=m_pending.size()-1;i>=0;--i) {
+            if (m_pending.at(i).src==path) m_pending.removeAt(i);
+            else words+=m_pending.at(i).data.size();
+        }
+        while (!m_pending.isEmpty() && (m_pending.size()>=3 || words>65*65*65*3)) {
+            words-=m_pending.first().data.size(); m_pending.removeFirst();
+        }
+        m_pending.append(e);
+        if (!m_armed) m_armed=QMetaObject::invokeMethod(this,"start",Qt::QueuedConnection);
+    }
+protected:
+    void timerEvent(QTimerEvent *event) {
+        if (event->timerId()!=timerId()) return;
+        stop();
+        QMutexLocker lock(&m_lock);
+        m_armed=false;
+        if (m_pending.isEmpty() || QCoreApplication::closingDown()) return;
+        const int left=QuietMs-int(qMin<qint64>(QuietMs,m_last.elapsed()));
+        if (left<=0 && PcamResources::canStart(PcamResources::Table) && g_lutWriting.testAndSetOrdered(0,1)) {
+            LutCacheSaveTask *task=0;
+            try {
+                task=new LutCacheSaveTask(m_pending.last());
+                if (task && task->granted() && QThreadPool::globalInstance()->tryStart(task)) {
+                    task=0;
+                    m_pending.removeLast();
+                } else { delete task; g_lutWriting.fetchAndStoreRelease(0); }
+            } catch (...) { delete task; g_lutWriting.fetchAndStoreRelease(0); }
+        }
+        if (!m_pending.isEmpty()) {
+            start(left>0 ? left : (PcamResources::cachePressure() ? 600 : int(QuietMs)));
+            m_armed=isActive();
+        } else setInterval(QuietMs);
+    }
+private:
+    enum { QuietMs=2300 };
+    QMutex m_lock;
+    GosClock m_last;
+    QList<PendingLut> m_pending;
+    bool m_armed;
+};
+Q_GLOBAL_STATIC(LutCacheIdle, lutCacheIdle)
 
 // 解析 .cube：LUT_3D_SIZE N 后跟 N^3 行 "r g b"（0..1 或 0..255 自动识别）
 bool Lut::load(const QString &path)
@@ -290,17 +411,37 @@ bool Lut::load(const QString &path)
     m_path = path;   // 2026-12-23：保留文件身份；即使后面解析失败也不会把旧路径当有效
     const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
     m_size = 0;
-    m_data.clear();
+    m_sourceKey.clear();
+    m_data = QVector<quint16>();   // Drop any previous allocation before loading the next cube.
     m_name = QFileInfo(path).baseName();
     for (int k = 0; k < 3; k++) { m_dmin[k] = 0.0f; m_dmax[k] = 1.0f; }   // r101：DOMAIN 默认 0..1
 
-    // U21：首次访问先清缓存目录的孤儿 tmp/.old/旧 magic；之后命中只读 ~1.65MB（代替 read 742ms + tok 511ms）
-    static bool s_lutCacheSwept = false;
-    if (!s_lutCacheSwept) { s_lutCacheSwept = true; lutCacheSweep(); }
+    LutCacheIdle *idle=0;
+    if (QCoreApplication::instance() && !QCoreApplication::closingDown()) {
+        try {
+            // Serialize initial construction: Qt4 can create competing temporary
+            // Q_GLOBAL_STATIC instances on simultaneous background first use.
+            { QMutexLocker init(&g_lutTimerInit); idle=lutCacheIdle(); }
+            PendingLut hit;
+            if (idle && idle->touch(path,hit) && lutSourceMatches(path,hit.bytes,hit.stamp) &&
+                !hit.key.isEmpty() && hit.key==lutFileKey(path)) {
+                m_sourceKey=hit.key;
+                m_name=hit.title; m_size=hit.n; m_data=hit.data;
+                memcpy(m_dmin,hit.lo,sizeof(m_dmin)); memcpy(m_dmax,hit.hi,sizeof(m_dmax));
+                return isValid();
+            }
+        } catch (...) {} // optional shortcut, continue with normal load
+    }
+    // Serialize recovery with the first lookup. Other loads never scan the directory.
+    {
+        QMutexLocker guard(&g_lutSweepLock);
+        static bool s_lutCacheSwept = false;
+        if (!s_lutCacheSwept) { lutCacheSweep(); s_lutCacheSwept = true; }
+    }
     {
         const qint64 tc0 = QDateTime::currentMSecsSinceEpoch();
         int cn = 0; float cdmin[3], cdmax[3]; QVector<quint16> cd;
-        if (lutCacheLoad(path, cn, cdmin, cdmax, cd)) {
+        if (lutCacheLoad(path, m_sourceKey, cn, cdmin, cdmax, cd)) {
             m_size = cn;
             for (int k = 0; k < 3; k++) { m_dmin[k] = cdmin[k]; m_dmax[k] = cdmax[k]; }
             m_data = cd;
@@ -310,10 +451,13 @@ bool Lut::load(const QString &path)
         }
     }
 
+    const QFileInfo sourceInfo(path);
+    const qint64 sourceSize = sourceInfo.size(), sourceStamp = sourceInfo.lastModified().toMSecsSinceEpoch();
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return false;
     if (f.size() <= 0 || f.size() > 8LL*1024*1024) { GLOG(QString("LUTLOAD %1 rejected size=%2").arg(m_name).arg(f.size())); return false; }   // v39：readAll 前硬上限
-    const QByteArray raw = f.readAll();
+    QByteArray raw = f.readAll();
+    if (raw.size() != sourceSize || f.error() != QFile::NoError) return false;
     f.close();
     const qint64 t1 = QDateTime::currentMSecsSinceEpoch();
 
@@ -403,113 +547,133 @@ bool Lut::load(const QString &path)
 
     }
     if (qs.size() != expected * expected * expected * 3) return false;
+    // No parser pointer is used below. Release the text before allocating the
+    // 16-bit table, including on the synchronous N8 cache path.
+    const int rawBytes = raw.size();
+    { QBuffer source(&raw);
+      if (!source.open(QIODevice::ReadOnly)) return false;
+      m_sourceKey = lutSourceKey(path,source); }
+    raw = QByteArray();
     const qint64 t3 = QDateTime::currentMSecsSinceEpoch();
 
     // 3) 归一化：r101 —— 只有明显是 0..255 编码（出现 >1.5）才按 255 缩放；轻微 >1 的 HDR/扩展域表不再被整表压暗
     //    r107：用定点阈值（1.5*257*65536），不再经过 float。
+    const quint32 *values = qs.constData();
     int nBig = 0;
-    for (int i = 0; i < qs.size(); i++) if (qs[i] > (257u * 65536u * 3u) / 2u) nBig++;
+    for (int i = 0; i < qs.size(); i++) if (values[i] > (257u * 65536u * 3u) / 2u) nBig++;
     const bool scaled = nBig * 64 > qs.size();   // r108：需 >=1/64 的值 >1.5 才判 0..255 表（防个别离群值把整表压暗）
     const qint64 t4 = QDateTime::currentMSecsSinceEpoch();
 
     // 4) 转 16 位定点：q = round(value*257*65536)，直接整数换算（无浮点/NaN 问题）
+    if (!lutSourceMatches(path, sourceSize, sourceStamp)) return false;
     m_size = expected;
     m_data.resize(qs.size());
+    quint16 *target = m_data.data();
     if (scaled) {
         for (int i = 0; i < qs.size(); i++)
-            m_data[i] = (quint16)((qs[i] + 32768u) >> 16);                  // == round(value*257)
+            target[i] = (quint16)((values[i] + 32768u) >> 16);                  // == round(value*257)
     } else {
         const quint32 kOne = 257u * 65536u;                                  // 1.0 的定点
         for (int i = 0; i < qs.size(); i++) {
-            const quint32 q = qs[i];
+            const quint32 q = values[i];
             // q>=kOne 时先夹 65535，避免 q*255 溢出 32 位
-            m_data[i] = q >= kOne ? 65535 : (quint16)((q * 255u + 32768u) >> 16);   // == round(value*65535)
+            target[i] = q >= kOne ? 65535 : (quint16)((q * 255u + 32768u) >> 16);   // == round(value*65535)
         }
     }
+    qs = QVector<quint32>();   // Cache writes need only the 16-bit table.
     const qint64 t5 = QDateTime::currentMSecsSinceEpoch();
     GLOG(QString("LUTLOAD %1 n=%2 bytes=%3 read=%4 hdr=%5 tok=%6 scan=%7 conv=%8 total=%9 scaled=%10")
-         .arg(m_name).arg(expected).arg(raw.size()).arg(t1-t0).arg(t2-t1).arg(t3-t2).arg(t4-t3).arg(t5-t4).arg(t5-t0).arg(scaled ? 1 : 0));
-    // 2026-12-25：缓存写回改后台线程池，UI线程不再等写盘；下次选同一张仍可命中磁盘缓存
-    QThreadPool::globalInstance()->start(new LutCacheSaveTask(path, expected, m_dmin, m_dmax, m_data));
+         .arg(m_name).arg(expected).arg(rawBytes).arg(t1-t0).arg(t2-t1).arg(t3-t2).arg(t4-t3).arg(t5-t4).arg(t5-t0).arg(scaled ? 1 : 0));
+    if (idle) {
+        try { idle->defer(path,m_name,m_sourceKey,sourceSize,sourceStamp,expected,m_dmin,m_dmax,m_data); } catch (...) {}
+    }
     return isValid();
 }
 
 // 整数定点四面体插值（读 src 写 dst；src 与 dst 可为同一缓冲——逐像素先读后写，无跨像素依赖）。
-// 808 为软浮点：采用 15 位小数定点——diff(≤65535)×frac(≤32767) 恰在 int32 范围内，
-// 全程 32 位乘法（ARM11 单周期）；三分数经排序网络确定四面体走向，单条插值路径无数据依赖分支
-// （比三线性少一半查表、免 64 位乘法、免分支预测失败，速度约 3 倍且更平滑——Adobe/DaVinci 同法）。
-void Lut::applyInto(const QImage &src, QImage &dst, const QAtomicInt *abortFlag) const
+// 保持四面体及 16 位表不变。四个顶点一次加权后按 65535→255 舍入，避免三段差分截断和 >>8 的暗亮偏差。
+// 每像素只用 32 位整数；预览、原地套色和后台定稿共用。
+void Lut::applyInto(const QImage &src, QImage &dst, const QAtomicInt *abortFlag, int uprightExif) const
 {
     if (!isValid() || src.isNull()) return;
+    if (uprightExif!=1 && (&src==&dst || src.format()!=QImage::Format_RGB32 ||
+                           uprightExif<2 || uprightExif>8 || (abortFlag && *abortFlag))) return;
     // RGB16 等非 4 字节格式：先统一转 RGB32 再处理（防按 4 字节读 2 字节像素造成花屏）
     if (src.format() != QImage::Format_RGB32 && src.format() != QImage::Format_ARGB32) {
         dst = src.convertToFormat(QImage::Format_RGB32);
         applyInto(dst, dst, abortFlag);
         return;
     }
-    if (dst.size() != src.size() || (dst.format() != QImage::Format_RGB32 && dst.format() != QImage::Format_ARGB32))
-        dst = QImage(src.size(), QImage::Format_RGB32);
+    QSize target=src.size();
+    if (uprightExif>=5) target.transpose();
+    if (dst.size() != target || (dst.format() != QImage::Format_RGB32 && dst.format() != QImage::Format_ARGB32))
+        dst = QImage(target, QImage::Format_RGB32);
     if (dst.isNull()) { GLOG("LUT applyInto: dst alloc FAILED -> keep previous frame"); return; }   // v39：低内存不再写空 scanLine
     dst.detach();   // v83：防止src/dst为同一QImage（自别名）时dst.scanLine触发detach使已取的src行指针悬垂
 
+    if (dst.isNull()) { GLOG("LUT applyInto: dst detach FAILED"); return; }
     const int w = src.width(), h = src.height();
     const int n = m_size;
     const int nm1 = n - 1;
 
-    // 预计算 256 项轴查找表：pos = (base<<15) | frac15（base 0..n-1，frac 0..32767）
-    // r101：按 DOMAIN_MIN/MAX 逐通道映射（默认 0..1 时与原公式一致）
     int axisR[256], axisG[256], axisB[256];
-    lutBuildAxis(axisR, nm1, m_dmin[0], m_dmax[0]);
-    lutBuildAxis(axisG, nm1, m_dmin[1], m_dmax[1]);
-    lutBuildAxis(axisB, nm1, m_dmin[2], m_dmax[2]);
-
+    // For [0,1] the lower 7 fractional bits are always zero, leaving
+    // room for the complete vertex offset and axis ID. Preserve the original
+    // 1/32640 step for all other .cube DOMAIN declarations.
+    const bool packed = n<=65 && m_dmin[0]==0.f && m_dmin[1]==0.f && m_dmin[2]==0.f
+                     && m_dmax[0]==1.f && m_dmax[1]==1.f && m_dmax[2]==1.f;
+    lutBuildAxis(axisR, nm1, m_dmin[0], m_dmax[0], 1, 0, packed);
+    lutBuildAxis(axisG, nm1, m_dmin[1], m_dmax[1], n, 1, packed);
+    lutBuildAxis(axisB, nm1, m_dmin[2], m_dmax[2], packed ? n*n : n, 2, packed);
     const quint16 *d = m_data.constData();
-    const int n3 = n * 3;
-    const int n2_3 = n * n * 3;
-#define LERP(ia, ib, f) ((((int)(d[(ib)]) - (int)(d[(ia)])) * (f)) >> 15)
-#define TETRAP(c0, c1, c2, c3, f1, f2, f3) \
-    ((int)(d[(c0)]) + LERP(c0, c1, f1) + LERP(c1, c2, f2) + LERP(c2, c3, f3))
-    for (int y = 0; y < h; y++) {
-        if (abortFlag && *abortFlag) return;   // r87：中止标志由调用方传入（主线程预览传 0 → 不再被后台取消误伤定格）
-        const QRgb *line = (const QRgb *)src.constScanLine(y);
-        QRgb *o = (QRgb *)dst.scanLine(y);
-        for (int x = 0; x < w; x++) {
-            const QRgb px = line[x];
-            const int ax = axisR[qRed(px)], ay = axisG[qGreen(px)], az = axisB[qBlue(px)];
-            const int x0 = ax >> 15, y0 = ay >> 15, z0 = az >> 15;
-            const int fx = ax & 0x7fff, fy = ay & 0x7fff, fz = az & 0x7fff;
-            const int x1 = x0 < nm1 ? x0 + 1 : x0;
-            const int y1 = y0 < nm1 ? y0 + 1 : y0;
-            const int z1 = z0 < nm1 ? z0 + 1 : z0;
-
-            const int base = ((z0 * n + y0) * n + x0) * 3;
-
-            // 三个轴：分数 + 单位步进偏移（轴被钳制在边界时步进为 0）
-            int f1 = fx, f2 = fy, f3 = fz;
-            int o1 = (x1 == x0) ? 0 : 3;
-            int o2 = (y1 == y0) ? 0 : n3;
-            int o3 = (z1 == z0) ? 0 : n2_3;
-            // 排序网络：按分数降序（f1 最大），同步交换步进偏移——单条插值路径，无数据依赖分支
-            if (f1 < f2) { int t = f1; f1 = f2; f2 = t; t = o1; o1 = o2; o2 = t; }
-            if (f2 < f3) { int t = f2; f2 = f3; f3 = t; t = o2; o2 = o3; o3 = t; }
-            if (f1 < f2) { int t = f1; f1 = f2; f2 = t; t = o1; o1 = o2; o2 = t; }
-
-            const int c0 = base;
-            const int c1 = base + o1;
-            const int c2 = base + o1 + o2;
-            const int c3 = base + o1 + o2 + o3;
-
-            const int ro = TETRAP(c0, c1, c2, c3, f1, f2, f3);
-            const int go = TETRAP(c0 + 1, c1 + 1, c2 + 1, c3 + 1, f1, f2, f3);
-            const int bo = TETRAP(c0 + 2, c1 + 2, c2 + 2, c3 + 2, f1, f2, f3);
-
-            // 关键钳制：整数截断累计误差可把 0 附近的插值结果压到 -1/-2——
-            // 若直接 qRgb(-1,...)，-1 打包成 0xFF 通道 → 暗部出现纯红/纯蓝小方块（用户实测两个 LUT 复现）
-            o[x] = qRgb(qBound(0, ro >> 8, 255), qBound(0, go >> 8, 255), qBound(0, bo >> 8, 255)) | (px & 0xff000000);
+    const int steps[3] = {3, n*3, n*n*3};
+    const int diagonal = steps[0]+steps[1]+steps[2];
+    if (uprightExif!=1) {
+        // Gather a small block in sensor order, then grade straight into
+        // the writer's frame. No full rotated intermediate or second LUT.
+        const bool turn=uprightExif>=5;
+        const bool flipX=uprightExif==2 || uprightExif==3 || uprightExif==6 || uprightExif==7;
+        const bool flipY=uprightExif==3 || uprightExif==4 || uprightExif==7 || uprightExif==8;
+        const int pitch=src.bytesPerLine()/4;
+        const int sx=flipX?-1:1, sy=flipY?-pitch:pitch;
+        const QRgb *first=reinterpret_cast<const QRgb *>(src.constBits())+
+            (flipX?w-1:0)+(flipY?h-1:0)*pitch;
+        const int dx=turn?sy:sx,dy=turn?sx:sy;
+        QRgb *output=reinterpret_cast<QRgb *>(dst.bits());
+        const int stride=dst.bytesPerLine()/4;
+        QRgb tile[16*16];
+        for (int y=0;y<target.height();y+=16) {
+            const int ny=qMin(16,target.height()-y);
+            for (int x=0;x<target.width();x+=16) {
+                if (abortFlag && *abortFlag) { dst=QImage(); return; }
+                const int nx=qMin(16,target.width()-x);
+                const QRgb *block=first+y*dy+x*dx;
+                for (int j=0;j<ny;++j) {
+                    const QRgb *row=block+j*dy;
+                    QRgb *line=tile+16*j;
+                    int i=0;
+                    for (;i+3<nx;i+=4) {
+                        line[i]=row[i*dx]; line[i+1]=row[(i+1)*dx];
+                        line[i+2]=row[(i+2)*dx]; line[i+3]=row[(i+3)*dx];
+                    }
+                    for (;i<nx;++i) line[i]=row[i*dx];
+                }
+                for (int j=0;j<ny;++j) {
+                    QRgb *out=output+(y+j)*stride+x;
+                    if (packed) gradeRow<true>(tile+16*j,out,nx,axisR,axisG,axisB,d,steps,n,diagonal);
+                    else gradeRow<false>(tile+16*j,out,nx,axisR,axisG,axisB,d,steps,n,diagonal);
+                }
+            }
         }
+        return;
     }
-#undef LERP
-#undef TETRAP
+    for (int y=0; y<h; ++y) {
+        if (abortFlag && *abortFlag) return;
+        const QRgb *line = reinterpret_cast<const QRgb *>(src.constScanLine(y));
+        QRgb *out = reinterpret_cast<QRgb *>(dst.scanLine(y));
+        if (packed) gradeRow<true>(line,out,w,axisR,axisG,axisB,d,steps,n,diagonal);
+        else gradeRow<false>(line,out,w,axisR,axisG,axisB,d,steps,n,diagonal);
+    }
 }
 
 // 原地套用（深拷贝后再写：scanLine 不触发隐式共享 detach，写穿会污染共享同一缓冲的其它 QImage）

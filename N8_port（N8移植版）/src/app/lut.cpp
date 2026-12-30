@@ -30,17 +30,20 @@ static void lutParseFloats(const char *c, const char *e, float *out, int n)
         out[k] = (float)strtod(b, 0);
     }
 }
-static void lutBuildAxis(int *axis, int nm1, float dmin, float dmax)   // r101：DOMAIN -> 15 位定点 axis 表
+static void lutBuildAxis(int *axis, int nm1, float dmin, float dmax, int stride)
 {
-    if (!(dmax > dmin)) { dmin = 0.0f; dmax = 1.0f; }
-    for (int i = 0; i < 256; i++) {
-        float u = ((i / 255.0f) - dmin) / (dmax - dmin);
-        if (u < 0.0f) u = 0.0f;
-        if (u > 1.0f) u = 1.0f;
-        int sc = (int)(u * nm1 * 255.0f + 0.5f);
-        int base = sc / 255;
-        int frac = ((sc - base * 255) << 15) / 255;
-        axis[i] = (base << 15) | frac;
+    // 分母 255*128：默认域下每个 8 位输入恰好落在整数坐标上。仅自定义 DOMAIN 在建轴时使用浮点。
+    const int den = 255 * 128;
+    const bool normal = (dmin == 0.0f && dmax == 1.0f) || !(dmax > dmin);
+    for (int i = 0; i < 256; ++i) {
+        int coord = i * nm1 * 128;
+        if (!normal) {
+            const double u = (i / 255.0 - dmin) / (double(dmax) - dmin);
+            coord = u <= 0.0 ? 0 : (u >= 1.0 ? nm1 * den : int(u * (nm1 * den) + 0.5));
+        }
+        // 末端用最后一个有效单元的全权重，四个顶点始终在表内。低 16 位为预乘的网格坐标。
+        const int base = qMin(nm1 - 1, coord / den);
+        axis[i] = ((coord - base * den) << 16) | (base * stride);
     }
 }
 
@@ -208,14 +211,21 @@ static bool lutCacheLoad(const QString &src, int &n, float *dmin, float *dmax, Q
     return true;
 }
 
-static void lutCacheSave(const QString &src, int n, const float *dmin, const float *dmax, const QVector<quint16> &data)
+// 首次清扫与首批后台快选不能同时读写 .tmp/.old。后续读取不持有写盘锁。
+static QMutex g_lutSweepLock;
+static QMutex g_lutWriteLock;
+static bool lutSourceMatches(const QString &src, qint64 bytes, qint64 stamp)
 {
-    const QFileInfo fi(src);
-    if (!fi.isFile() || data.isEmpty()) return;
+    const QFileInfo current(src);
+    return current.isFile() && current.size() == bytes && current.lastModified().toMSecsSinceEpoch() == stamp;
+}
+
+static void lutCacheSave(const QString &src, qint64 sz, qint64 mt, int n, const float *dmin, const float *dmax, const QVector<quint16> &data)
+{
+    // 只写读取当时的源版本。后台开始前若被同名替换，旧表绝不能套上新文件的元数据。
+    if (data.isEmpty() || !lutSourceMatches(src, sz, mt)) return;
     const quint32 nn = (quint32)n, cnt = (quint32)data.size();
     if (cnt != nn * nn * nn * 3u) return;
-    const qint64 sz = (qint64)fi.size();
-    const qint64 mt = fi.lastModified().toMSecsSinceEpoch();
     const QByteArray srcHash = QCryptographicHash::hash(src.toUtf8(), QCryptographicHash::Sha1);
     if (srcHash.size() != 20) return;
     QByteArray b;
@@ -245,6 +255,7 @@ static void lutCacheSave(const QString &src, int n, const float *dmin, const flo
             return;
         }
     }
+    if (!lutSourceMatches(src, sz, mt)) { QFile::remove(tp); return; }
     const bool cpExists = QFile::exists(cp);
     // 审计修复：只有当前 cp 存在时才删除被遮蔽的旧 .old；cp 缺失而 .old 是最后可用缓存时保留，等新 tmp 成功后再清。
     if (cpExists && QFile::exists(old) && !QFile::remove(old)) { GLOG(QString("LUT cache save stale .old remove FAIL %1").arg(old)); QFile::remove(tp); return; }
@@ -271,17 +282,16 @@ static void lutCacheSave(const QString &src, int n, const float *dmin, const flo
 class LutCacheSaveTask : public QRunnable
 {
 public:
-    LutCacheSaveTask(const QString &src, int n, const float *dmin, const float *dmax, const QVector<quint16> &data)
-        : m_src(src), m_n(n), m_data(data) { for (int k = 0; k < 3; k++) { m_dmin[k] = dmin[k]; m_dmax[k] = dmax[k]; } }
+    LutCacheSaveTask(const QString &src, qint64 bytes, qint64 stamp, int n, const float *dmin, const float *dmax, const QVector<quint16> &data)
+        : m_src(src), m_bytes(bytes), m_stamp(stamp), m_n(n), m_data(data) { for (int k = 0; k < 3; k++) { m_dmin[k] = dmin[k]; m_dmax[k] = dmax[k]; } }
     void run() {
-        static QMutex s_writeMu;
-        QMutexLocker l(&s_writeMu);
+        QMutexLocker l(&g_lutWriteLock);
         const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
-        lutCacheSave(m_src, m_n, m_dmin, m_dmax, m_data);
+        lutCacheSave(m_src, m_bytes, m_stamp, m_n, m_dmin, m_dmax, m_data);
         GLOG(QString("LUT cache save async done %1 ms=%2").arg(QFileInfo(m_src).baseName()).arg(QDateTime::currentMSecsSinceEpoch() - t0));
     }
 private:
-    QString m_src; int m_n; float m_dmin[3], m_dmax[3]; QVector<quint16> m_data;
+    QString m_src; qint64 m_bytes, m_stamp; int m_n; float m_dmin[3], m_dmax[3]; QVector<quint16> m_data;
 };
 
 // 解析 .cube：LUT_3D_SIZE N 后跟 N^3 行 "r g b"（0..1 或 0..255 自动识别）
@@ -290,14 +300,17 @@ bool Lut::load(const QString &path)
     m_path = path;   // 2026-12-23：保留文件身份；即使后面解析失败也不会把旧路径当有效
     const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
     m_size = 0;   // 审计修复：先清旧表数据再拒绝超大/缺失文件，避免 isValid 仍真但 path 已换成新路径
-    m_data.clear();
+    m_data = QVector<quint16>();   // Drop any previous allocation before loading the next cube.
     m_name = QFileInfo(path).baseName();
     for (int k = 0; k < 3; k++) { m_dmin[k] = 0.0f; m_dmax[k] = 1.0f; }   // r101：DOMAIN 默认 0..1
     { const QFileInfo lfi(path); if (!lfi.exists() || lfi.size() <= 0 || lfi.size() > 8 * 1024 * 1024) { GLOG(QString("LUTLOAD reject size %1 bytes: %2").arg(lfi.size()).arg(path)); return false; } }   // r125-n8：限 8MB，防超大 .cube 把 256MB 机拖死
 
     // U21：首次访问先清缓存目录的孤儿 tmp/.old/旧 magic；之后命中只读 ~1.65MB（代替 read 742ms + tok 511ms）
-    static bool s_lutCacheSwept = false;
-    if (!s_lutCacheSwept) { s_lutCacheSwept = true; lutCacheSweep(); }
+    {
+        QMutexLocker guard(&g_lutSweepLock);
+        static bool s_lutCacheSwept = false;
+        if (!s_lutCacheSwept) { lutCacheSweep(); s_lutCacheSwept = true; }
+    }
     {
         const qint64 tc0 = QDateTime::currentMSecsSinceEpoch();
         int cn = 0; float cdmin[3], cdmax[3]; QVector<quint16> cd;
@@ -311,10 +324,13 @@ bool Lut::load(const QString &path)
         }
     }
 
+    const QFileInfo sourceInfo(path);
+    const qint64 sourceSize = sourceInfo.size(), sourceStamp = sourceInfo.lastModified().toMSecsSinceEpoch();
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return false;
     if (f.size() <= 0 || f.size() > 8LL*1024*1024) { GLOG(QString("LUTLOAD %1 rejected size=%2").arg(m_name).arg(f.size())); return false; }   // v39：readAll 前硬上限
-    const QByteArray raw = f.readAll();
+    QByteArray raw = f.readAll();
+    if (raw.size() != sourceSize || f.error() != QFile::NoError) return false;
     f.close();
     const qint64 t1 = QDateTime::currentMSecsSinceEpoch();
 
@@ -404,35 +420,43 @@ bool Lut::load(const QString &path)
 
     }
     if (qs.size() != expected * expected * expected * 3) return false;
+    // No parser pointer is used below. Release the text before allocating the
+    // 16-bit table, including on the synchronous N8 cache path.
+    const int rawBytes = raw.size();
+    raw = QByteArray();
     const qint64 t3 = QDateTime::currentMSecsSinceEpoch();
 
     // 3) 归一化：r101 —— 只有明显是 0..255 编码（出现 >1.5）才按 255 缩放；轻微 >1 的 HDR/扩展域表不再被整表压暗
     //    r107：用定点阈值（1.5*257*65536），不再经过 float。
+    const quint32 *values = qs.constData();
     int nBig = 0;
-    for (int i = 0; i < qs.size(); i++) if (qs[i] > (257u * 65536u * 3u) / 2u) nBig++;
+    for (int i = 0; i < qs.size(); i++) if (values[i] > (257u * 65536u * 3u) / 2u) nBig++;
     const bool scaled = nBig * 64 > qs.size();   // r108：需 >=1/64 的值 >1.5 才判 0..255 表（防个别离群值把整表压暗）
     const qint64 t4 = QDateTime::currentMSecsSinceEpoch();
 
     // 4) 转 16 位定点：q = round(value*257*65536)，直接整数换算（无浮点/NaN 问题）
+    if (!lutSourceMatches(path, sourceSize, sourceStamp)) return false;
     m_size = expected;
     m_data.resize(qs.size());
+    quint16 *target = m_data.data();
     if (scaled) {
         for (int i = 0; i < qs.size(); i++)
-            m_data[i] = (quint16)((qs[i] + 32768u) >> 16);                  // == round(value*257)
+            target[i] = (quint16)((values[i] + 32768u) >> 16);                  // == round(value*257)
     } else {
         const quint32 kOne = 257u * 65536u;                                  // 1.0 的定点
         for (int i = 0; i < qs.size(); i++) {
-            const quint32 q = qs[i];
+            const quint32 q = values[i];
             // q>=kOne 时先夹 65535，避免 q*255 溢出 32 位
-            m_data[i] = q >= kOne ? 65535 : (quint16)((q * 255u + 32768u) >> 16);   // == round(value*65535)
+            target[i] = q >= kOne ? 65535 : (quint16)((q * 255u + 32768u) >> 16);   // == round(value*65535)
         }
     }
+    qs = QVector<quint32>();   // Cache writes need only the 16-bit table.
     const qint64 t5 = QDateTime::currentMSecsSinceEpoch();
     GLOG(QString("LUTLOAD %1 n=%2 bytes=%3 read=%4 hdr=%5 tok=%6 scan=%7 conv=%8 total=%9 scaled=%10")
-         .arg(m_name).arg(expected).arg(raw.size()).arg(t1-t0).arg(t2-t1).arg(t3-t2).arg(t4-t3).arg(t5-t4).arg(t5-t0).arg(scaled ? 1 : 0));
+         .arg(m_name).arg(expected).arg(rawBytes).arg(t1-t0).arg(t2-t1).arg(t3-t2).arg(t4-t3).arg(t5-t4).arg(t5-t0).arg(scaled ? 1 : 0));
     // 2026-12-25：缓存写回改后台线程池，UI线程不再等写盘；下次选同一张仍可命中磁盘缓存
 #ifndef PCAM_TARGET_N8
-    QThreadPool::globalInstance()->start(new LutCacheSaveTask(path, expected, m_dmin, m_dmax, m_data));
+    QThreadPool::globalInstance()->start(new LutCacheSaveTask(path, sourceSize, sourceStamp, expected, m_dmin, m_dmax, m_data));
 #else
     // 2026-12-26 N8：QThreadPool::start 在真机选LUT时实测偶发阻塞 0.4–0.8s（LUTLOAD 224ms 后还要等0.5–0.9s），且后台写卡抢CPU；
     // N8浏览LUT优先响应：不在选择时写缓存（已有缓存仍会LUTLOADCACHE命中；本会话内存缓存仍生效）。
@@ -441,9 +465,8 @@ bool Lut::load(const QString &path)
 }
 
 // 整数定点四面体插值（读 src 写 dst；src 与 dst 可为同一缓冲——逐像素先读后写，无跨像素依赖）。
-// 808 为软浮点：采用 15 位小数定点——diff(≤65535)×frac(≤32767) 恰在 int32 范围内，
-// 全程 32 位乘法（ARM11 单周期）；三分数经排序网络确定四面体走向，单条插值路径无数据依赖分支
-// （比三线性少一半查表、免 64 位乘法、免分支预测失败，速度约 3 倍且更平滑——Adobe/DaVinci 同法）。
+// 保持四面体及 16 位表不变。四个顶点一次加权后按 65535→255 舍入，避免三段差分截断和 >>8 的暗亮偏差。
+// 每像素只用 32 位整数；预览、原地套色和后台定稿共用。
 void Lut::applyInto(const QImage &src, QImage &dst, const QAtomicInt *abortFlag) const
 {
     if (!isValid() || src.isNull()) return;
@@ -458,64 +481,46 @@ void Lut::applyInto(const QImage &src, QImage &dst, const QAtomicInt *abortFlag)
     if (dst.isNull()) { GLOG("LUT applyInto: dst alloc FAILED -> keep previous frame"); return; }   // v39：低内存不再写空 scanLine
     dst.detach();   // v83：防止src/dst为同一QImage（自别名）时dst.scanLine触发detach使已取的src行指针悬垂
 
+    if (dst.isNull()) { GLOG("LUT applyInto: dst detach FAILED"); return; }
     const int w = src.width(), h = src.height();
     const int n = m_size;
     const int nm1 = n - 1;
 
-    // 预计算 256 项轴查找表：pos = (base<<15) | frac15（base 0..n-1，frac 0..32767）
-    // r101：按 DOMAIN_MIN/MAX 逐通道映射（默认 0..1 时与原公式一致）
     int axisR[256], axisG[256], axisB[256];
-    lutBuildAxis(axisR, nm1, m_dmin[0], m_dmax[0]);
-    lutBuildAxis(axisG, nm1, m_dmin[1], m_dmax[1]);
-    lutBuildAxis(axisB, nm1, m_dmin[2], m_dmax[2]);
-
+    lutBuildAxis(axisR, nm1, m_dmin[0], m_dmax[0], 1);
+    lutBuildAxis(axisG, nm1, m_dmin[1], m_dmax[1], n);
+    lutBuildAxis(axisB, nm1, m_dmin[2], m_dmax[2], n);
     const quint16 *d = m_data.constData();
-    const int n3 = n * 3;
-    const int n2_3 = n * n * 3;
-#define LERP(ia, ib, f) ((((int)(d[(ib)]) - (int)(d[(ia)])) * (f)) >> 15)
-#define TETRAP(c0, c1, c2, c3, f1, f2, f3) \
-    ((int)(d[(c0)]) + LERP(c0, c1, f1) + LERP(c1, c2, f2) + LERP(c2, c3, f3))
-    for (int y = 0; y < h; y++) {
-        if (abortFlag && *abortFlag) return;   // r87：中止标志由调用方传入（主线程预览传 0 → 不再被后台取消误伤定格）
+    const int n3 = n * 3, n2_3 = n * n3, diagonal = 3 + n3 + n2_3;
+    for (int y = 0; y < h; ++y) {
+        if (abortFlag && *abortFlag) return;
         const QRgb *line = (const QRgb *)src.constScanLine(y);
         QRgb *o = (QRgb *)dst.scanLine(y);
-        for (int x = 0; x < w; x++) {
+        for (int x = 0; x < w; ++x) {
             const QRgb px = line[x];
             const int ax = axisR[qRed(px)], ay = axisG[qGreen(px)], az = axisB[qBlue(px)];
-            const int x0 = ax >> 15, y0 = ay >> 15, z0 = az >> 15;
-            const int fx = ax & 0x7fff, fy = ay & 0x7fff, fz = az & 0x7fff;
-            const int x1 = x0 < nm1 ? x0 + 1 : x0;
-            const int y1 = y0 < nm1 ? y0 + 1 : y0;
-            const int z1 = z0 < nm1 ? z0 + 1 : z0;
-
-            const int base = ((z0 * n + y0) * n + x0) * 3;
-
-            // 三个轴：分数 + 单位步进偏移（轴被钳制在边界时步进为 0）
-            int f1 = fx, f2 = fy, f3 = fz;
-            int o1 = (x1 == x0) ? 0 : 3;
-            int o2 = (y1 == y0) ? 0 : n3;
-            int o3 = (z1 == z0) ? 0 : n2_3;
-            // 排序网络：按分数降序（f1 最大），同步交换步进偏移——单条插值路径，无数据依赖分支
-            if (f1 < f2) { int t = f1; f1 = f2; f2 = t; t = o1; o1 = o2; o2 = t; }
-            if (f2 < f3) { int t = f2; f2 = f3; f3 = t; t = o2; o2 = o3; o3 = t; }
-            if (f1 < f2) { int t = f1; f1 = f2; f2 = t; t = o1; o1 = o2; o2 = t; }
-
-            const int c0 = base;
-            const int c1 = base + o1;
-            const int c2 = base + o1 + o2;
-            const int c3 = base + o1 + o2 + o3;
-
-            const int ro = TETRAP(c0, c1, c2, c3, f1, f2, f3);
-            const int go = TETRAP(c0 + 1, c1 + 1, c2 + 1, c3 + 1, f1, f2, f3);
-            const int bo = TETRAP(c0 + 2, c1 + 2, c2 + 2, c3 + 2, f1, f2, f3);
-
-            // 关键钳制：整数截断累计误差可把 0 附近的插值结果压到 -1/-2——
-            // 若直接 qRgb(-1,...)，-1 打包成 0xFF 通道 → 暗部出现纯红/纯蓝小方块（用户实测两个 LUT 复现）
-            o[x] = qRgb(qBound(0, ro >> 8, 255), qBound(0, go >> 8, 255), qBound(0, bo >> 8, 255)) | (px & 0xff000000);
+            const int base = ((ax & 65535) + (ay & 65535) + (az & 65535) * n) * 3;
+            // 高 16 位比较分数，低 16 位随分数携带对应轴步长。并列轴间权重为 0。
+            const int r = (ax & ~65535) | 3, g = (ay & ~65535) | n3, b = (az & ~65535) | n2_3;
+            // ARM GCCE 有符号数算术右移。每个键小于 INT_MAX，差值始终可表示。
+            const int delta = r - g, neg = delta & (delta >> 31);
+            const int rgMax = r - neg, rgMin = g + neg;
+            const int high = rgMax - b, low = b - rgMin;
+            const int hi = rgMax - (high & (high >> 31)), lo = rgMin + (low & (low >> 31));
+            const int mid = r ^ g ^ b ^ hi ^ lo;
+            const quint16 *c0 = d + base, *c3 = c0 + diagonal;
+            const quint16 *c1 = c0 + (hi & 65535), *c2 = c3 - (lo & 65535);
+            const int f1 = hi >> 16, f2 = mid >> 16, f3 = lo >> 16;
+            const int w0 = 32640 - f1, w1 = f1 - f2, w2 = f2 - f3, w3 = f3;
+            // 四个非负权重和恒为 32640。最大累加含舍入仅 2143256768，32 位有符号运算安全。
+            // round(sum / (128 * 65535))：先加半个量级再移 7 位。0..0xff7fff 上精确除 65535，
+            // 等价 (t + 1 + ((t + 1) >> 16)) >> 16。+1 合并到移位前，免逐像素除法。
+#define LUT_SUM(k) ((c0[k]*w0 + c1[k]*w1 + c2[k]*w2 + c3[k]*w3 + 4194368) >> 7)
+            const int rr = LUT_SUM(0), gg = LUT_SUM(1), bb = LUT_SUM(2);
+#undef LUT_SUM
+            o[x] = qRgb((rr + (rr >> 16)) >> 16, (gg + (gg >> 16)) >> 16, (bb + (bb >> 16)) >> 16);
         }
     }
-#undef LERP
-#undef TETRAP
 }
 
 // 原地套用（深拷贝后再写：scanLine 不触发隐式共享 detach，写穿会污染共享同一缓冲的其它 QImage）

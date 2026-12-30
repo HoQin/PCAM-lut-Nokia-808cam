@@ -267,12 +267,14 @@ bool jpegMakeExifLutNoteSegment(const QByteArray &srcExifSeg, int orientation, c
     return true;
 }
 
-QByteArray jpegExifSegmentFromFile(const QString &path)
+QByteArray jpegExifSegmentFromFile(const QString &path, int *orientation)
 {
+    if (orientation) *orientation = 1;
     QFile f(path);
     if (!f.open(QIODevice::ReadOnly)) return QByteArray();
     const QByteArray j = f.read(262144);
     f.close();
+    if (orientation) *orientation = jpegExifOrientation(j);
     int seg = -1, tp = -1, tl = -1;
     if (!jmFindExif(j, &seg, &tp, &tl)) return QByteArray();
     const int total = tl + 10;   // FFE1(2)+length(2)+Exif\\0\\0(6)+TIFF(tlen)

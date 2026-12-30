@@ -9,17 +9,20 @@
 #include <QDateTime>
 #include <QFile>
 #include <QFileInfo>
+#ifndef Q_OS_SYMBIAN
+#include <QTemporaryFile>
+#endif
 #include <QThread>
 #include <QByteArray>
 #include <QObject>
 #include <QPointer>
 #include "gosclock.h"
-#include <QCoreApplication>
-#include <QEventLoop>
+#include "camtransitions_p.h"
 #include <QMetaObject>
 #include <QStringList>
 #ifdef Q_OS_SYMBIAN
 #include <unistd.h>
+#include <f32file.h>
 #endif
 
 #include <e32std.h>
@@ -36,13 +39,6 @@
 #include <fbs.h>
 #include <coemain.h>
 #include <w32std.h>
-
-static void waitMs(int ms)
-{
-    GosClock t; t.start();
-    while (t.elapsed() < ms)
-        QCoreApplication::processEvents(QEventLoop::AllEvents, 20);
-}
 
 // real pixel size from the JPEG SOF marker (requested vs delivered check)
 static QSize jpegDims(const uchar *p, int n)
@@ -64,10 +60,10 @@ static QSize jpegDims(const uchar *p, int n)
 }
 
 // exposure time / ISO / bias from the EXIF block of a JPEG (what the camera really did)
-static void exifExposure(const uchar *p, int n, int *expUs, int *iso, int *bias100)
+static int exifExposure(const uchar *p, int n, int *expUs, int *iso, int *bias100)
 {
     *expUs = 0; *iso = 0; *bias100 = 0;
-    if (n < 16 || p[0] != 0xFF || p[1] != 0xD8) return;
+    if (n < 16 || p[0] != 0xFF || p[1] != 0xD8) return 0;
     int i = 2; const uchar *t = 0; int tl = 0;
     while (i + 10 < n && p[i] == 0xFF) {
         int m = p[i + 1], len = (p[i + 2] << 8) | p[i + 3];
@@ -75,33 +71,77 @@ static void exifExposure(const uchar *p, int n, int *expUs, int *iso, int *bias1
         if (m == 0xDA) break;
         i += 2 + len;
     }
-    if (!t || tl < 16) return;
-    const bool le = t[0] == 'I';
+    if (!t || tl < 16) return 0;
+    const bool le = t[0] == 'I' && t[1] == 'I';
+    if (!le && !(t[0]=='M' && t[1]=='M')) return 0;
+    int valid = 0; // bit 0 exposure, bit 1 ISO, bit 2 signed bias (including zero)
 #define R16(o) (le ? (t[o] | (t[(o) + 1] << 8)) : ((t[o] << 8) | t[(o) + 1]))
-#define R32(o) (le ? (uint)(t[o] | (t[(o) + 1] << 8) | (t[(o) + 2] << 16) | (t[(o) + 3] << 24)) : (uint)((t[o] << 24) | (t[(o) + 1] << 16) | (t[(o) + 2] << 8) | t[(o) + 3]))
+#define R32(o) (le ? (uint)(t[o] | (t[(o) + 1] << 8) | (t[(o) + 2] << 16) | ((uint)t[(o) + 3] << 24)) : (uint)(((uint)t[o] << 24) | (t[(o) + 1] << 16) | (t[(o) + 2] << 8) | t[(o) + 3]))
+    if (R16(2) != 42) return 0;
     uint ifd = R32(4), sub = 0;
-    if (ifd > (uint)tl - 2) return;   // r67：防无符号回绕
+    if (ifd < 8 || ifd > (uint)tl - 2) return 0;   // r67：防无符号回绕
     int cnt = R16(ifd);
-    for (int k = 0; k < cnt && ifd + 2 + k * 12 + 12 <= (uint)tl; k++) { uint e = ifd + 2 + k * 12; if (R16(e) == 0x8769) sub = R32(e + 8); }
-    if (!sub || sub > (uint)tl - 2) return;   // r67
+    for (int k = 0; k < cnt && ifd + 2 + k * 12 + 12 <= (uint)tl; k++) { uint e = ifd + 2 + k * 12; if (R16(e) == 0x8769 && R16(e+2)==4 && R32(e+4)==1) sub = R32(e + 8); }
+    if (sub < 8 || sub > (uint)tl - 2) return 0;   // r67
     cnt = R16(sub);
     for (int k = 0; k < cnt && sub + 2 + k * 12 + 12 <= (uint)tl; k++) {
         uint e = sub + 2 + k * 12; int tag = R16(e); uint v = R32(e + 8);
-        if (tag == 0x8827) *iso = R16(e + 8);
-        else if ((tag == 0x829A || tag == 0x9204) && v <= (uint)tl - 8) {   // r67：防回绕
-            double num = (tag == 0x9204) ? (double)(int)R32(v) : (double)R32(v), den = (tag == 0x9204) ? (double)(int)R32(v + 4) : (double)R32(v + 4);
-            if (den != 0) { if (tag == 0x829A) *expUs = (int)(num * 1e6 / den + 0.5); else *bias100 = (int)(num * 100.0 / den + (num * den >= 0 ? 0.5 : -0.5)); }
+        const int kind = R16(e + 2);
+        if (R32(e + 4) != 1) continue;
+        if (tag == 0x8827 && kind == 3 && R16(e + 8) != 0) {
+            *iso = R16(e + 8); valid |= 2;
+        } else if (v >= 8 && v <= (uint)tl - 8) {
+            if (tag == 0x829A && kind == 5) {
+                const uint den = R32(v + 4);
+                if (!den) continue;
+                const double usec = (double)R32(v) * 1000000.0 / den;
+                if (usec >= 0.5 && usec <= 2147483647.0) { *expUs = (int)(usec + 0.5); valid |= 1; }
+            } else if (tag == 0x9204 && kind == 10) {
+                const int den = (int)R32(v + 4);
+                if (!den) continue;
+                const double x = (double)(int)R32(v) * 100.0 / den;
+                if (x >= -2147483647.0 && x <= 2147483647.0) {
+                    *bias100 = (int)(x + (x >= 0 ? 0.5 : -0.5)); valid |= 4;
+                }
+            }
         }
     }
 #undef R16
 #undef R32
+    return valid;
 }
+
+// Time only uninterrupted bitmap acquisition. This is not the screen refresh rate.
+// The common path tests a counter only; sample the monotonic clock at boundaries.
+struct VfRateWindow
+{
+    GosClock clock;
+    int first, next;
+    VfRateWindow() : first(0), next(0) {}
+    void reset() { first = next = 0; }
+    void sample(int total)
+    {
+        if (!first) {
+            first = total;
+            next = total + 29;
+            clock.start();
+            return;
+        }
+        const int span = total - first;
+        const qint64 ms = clock.elapsed();
+        GLOG(QString("VF frames=%1 active fps=%2 spanFrames=%3 spanMs=%4")
+             .arg(total).arg(ms > 0 ? span * 1000.0 / ms : 0.0, 0, 'f', 1).arg(span).arg(ms));
+        next = total + 600;
+        first = total;
+        clock.start();
+    }
+};
 
 class CamEnginePriv : public MCameraObserver2
 {
 public:
     CamEnginePriv(CamEngine *qq) : q(qq), cam(0), snap(0), adv(0), ip(0), roi(0), fmt(CCamera::EFormatExif), uo(0),
-        evLogged(0), vfErrLogged(0), vfBadMode(false), gateTimer(0), gated(false), gateStarvedMs(0), gateFrames(0), captureCancelled(false), bufferSeen(false), writeSerial(0), writerHasJpeg(false), lostDuringWrite(false) {}
+        evLogged(0), vfErrLogged(0), vfReturned(0), vfSkipped(0), vfReports(0), vfChecked(0), gateTimer(0), gated(false), gateStarvedMs(0), gateFrames(0), captureCancelled(false), bufferSeen(false), writeSerial(0), writerHasJpeg(false), resumeRetried(false) {}
     CamEngine *q;
     CCamera *cam;
     CCamera::CCameraSnapshot *snap;    // 相机拍摄瞬间小图（ECamSnapshot）；可为空=设备不支持
@@ -113,12 +153,19 @@ public:
     QString capPath;
     bool captureCancelled;             // 取消拍照后忽略迟到的 ImageBufferReady，防止双回调/状态机污染
     bool bufferSeen;                   // 审计修复：本轮拍照只接受第一个 ImageBufferReady，防同轮双回调双写同 tmp
-    GosClock capClock, fpsClock;
+    GosClock capClock;
+    VfRateWindow vfRate;
+    int zoomPreset; // stored only until applyAll during the next open
     QTimer *openTimer, *afTimer, *capTimer, *vfTimer, *writeTimer;
     int writeSerial;
-    bool writerHasJpeg, lostDuringWrite;
-    int evLogged, vfErrLogged;
-    bool vfBadMode;
+    bool writerHasJpeg, resumeRetried;
+    QTimer *prepareTimer, *resumeTimer;
+    PcamPreparePlan prepare;
+    PcamDetachedWrite detached;
+    int evLogged, vfErrLogged, vfReturned, vfSkipped, vfReports, vfChecked;
+    // A valid skipped preview is also proof of camera progress.
+    // Neither error callbacks nor failed copies count as such.
+    int vfProgress() const { return q->m_frames + vfSkipped; }
     // v0.7: native 0.5 s timer above the camera's own active objects. It tells the watchdog that the active
     // scheduler is alive and trips the "viewfinder gate" when viewfinder frames keep coming but Qt's own events
     // (timers, posted events, paint) are not dispatched any more - see README_v7 "The hang".
@@ -131,7 +178,11 @@ public:
     void HandleEvent(const TECAMEvent &e);
     void ViewFinderReady(MCameraBuffer &b, TInt err);
     void ImageBufferReady(MCameraBuffer &b, TInt err);
-    void VideoBufferReady(MCameraBuffer &b, TInt) { b.Release(); }
+    void VideoBufferReady(MCameraBuffer &b, TInt) {
+        MCameraBuffer *volatile supplied = &b;
+        MCameraBuffer *const buffer = supplied;
+        if (buffer) buffer->Release();
+    }
 
     void orientationOverride();
     void preHint(const QSize &want);
@@ -144,18 +195,157 @@ class CapWriter : public QThread
 {
 public:
     CapWriter(const QByteArray &data, const QString &path, int rc0, int ms0, CamEngine *engine, int serial)
-        : m_data(data), m_path(path), m_rc(rc0), m_ms(ms0), m_engine(engine), m_serial(serial), m_cancel(0) {}
+        : m_data(data), m_path(path), m_rc(rc0), m_ms(ms0), m_serial(serial),
+          m_engine(engine), m_cancel(0), m_resultReady(0), m_resultBytes(0)
+    {
+        // Registered before deleteLater. The writer remains owned by the camera
+        // thread. A queued, argument-free completion can recover a lost post.
+        if (engine) {
+            try { QObject::connect(this, SIGNAL(finished()), engine,
+                                   SLOT(onCaptureWriterFinished()), Qt::QueuedConnection); }
+            catch (...) {} // The ordinary result post is still available.
+        }
+    }
+    bool matches(int serial, const QString &path) const
+    {
+        return serial == m_serial && path == m_path;
+    }
+    bool receipt(int serial, const QString &path, int &bytes, int &rc, int &ms)
+    {
+        if (!m_resultReady.fetchAndAddAcquire(0) || !matches(serial, path))
+            return false;
+        bytes = m_resultBytes; rc = m_rc; ms = m_ms;
+        return true;
+    }
     void requestCancel() { m_cancel.fetchAndStoreRelease(1); }   // U8：超时/作废时协作中止
+    static QString rescueName(const QString &path, int number) {
+        return path + (number==1 ? QString(".recovered.jpg") : QString(".recovered%1.jpg").arg(number));
+    }
+#ifndef Q_OS_SYMBIAN
+    // Keep QTemporaryFile's exclusive creation and the block policy in PcamJpegFile.
+    class CaptureTemp : public QTemporaryFile {
+    public:
+        explicit CaptureTemp(const QString &name) : QTemporaryFile(name) {}
+        bool openForBlocks() {
+            if (!QTemporaryFile::open(QIODevice::WriteOnly | QIODevice::Truncate)) return false;
+            setOpenMode(openMode() | QIODevice::Unbuffered);
+            return true;
+        }
+    };
+#endif
 protected:
     void run()
     {
         const qint64 t0 = QDateTime::currentMSecsSinceEpoch();
         int bytes = 0, rc = m_rc;
         if (m_rc == KErrNone && !m_data.isEmpty()) {
-            const QString tmp = m_path + ".tmp";   // 原子落盘：先写 .tmp 再改名，*.jpg 素材扫描永远看不到半成品
-            QFile f(tmp);
+#if defined(Q_OS_SYMBIAN) || defined(PCAM_TEST_CAPTURE_FILE)
+            // No QFile per-block buffering, implicit second flush on close, or
+            // copy fallback on a failed rename. Only clean up a file we created.
+            qint64 tOpen=t0, tWrite=t0, tFlush=t0, tCheck=t0;
+            TInt status=KErrNone;
+            bool owned=false, buffered=true;
+            int rescued=0;
+            try {
+                QString dest=m_path;
+                dest.replace('/','\\');
+                const QString temp=dest+".tmp", backup=dest+".old";
+                const TPtrC dst(reinterpret_cast<const TUint16*>(dest.utf16()),dest.length());
+                const TPtrC part(reinterpret_cast<const TUint16*>(temp.utf16()),temp.length());
+                const TPtrC old(reinterpret_cast<const TUint16*>(backup.utf16()),backup.length());
+                struct CaptureHandles {
+                    RFs fs;
+                    RFile file;
+                    const TPtrC &name;
+                    bool &ownsPart;
+                    CaptureHandles(const TPtrC &n, bool &flag) : name(n), ownsPart(flag) {}
+                    ~CaptureHandles() {
+                        file.Close();
+                        if (ownsPart) fs.Delete(name);
+                        fs.Close();
+                    }
+                } io(part,owned);
+                if (m_cancel.fetchAndAddOrdered(0)) status=KErrCancel;
+                else if (dest.length()<4 || temp.length()>KMaxFileName || dest.at(1)!=':' || dest.at(2)!='\\')
+                    status=KErrBadName;
+                else status=io.fs.Connect();
+                if (status==KErrNone) {
+                    status=io.file.Create(io.fs,part,EFileWrite|EFileShareExclusive|EFileWriteBuffered);
+                    if (status==KErrNotSupported || status==KErrArgument) {
+                        buffered=false;
+                        status=io.file.Create(io.fs,part,EFileWrite|EFileShareExclusive);
+                    }
+                    owned=status==KErrNone;
+                }
+                tOpen=QDateTime::currentMSecsSinceEpoch();
+                const int block=256*1024;
+                int offset=0;
+                while (status==KErrNone && offset<m_data.size()) {
+                    if (m_cancel.fetchAndAddOrdered(0)) { status=KErrCancel; break; }
+                    const int n=qMin(block,m_data.size()-offset);
+                    const TPtrC8 data(reinterpret_cast<const TUint8*>(m_data.constData()+offset),n);
+                    status=io.file.Write(data); // synchronous, the original buffer is alive throughout
+                    if (status==KErrNone) offset+=n;
+                }
+                tWrite=QDateTime::currentMSecsSinceEpoch();
+                // A stop during the last successful Write cannot make that
+                // complete file partial again. Verify before deciding to publish.
+                if (status==KErrNone) status=io.file.Flush();
+                tFlush=QDateTime::currentMSecsSinceEpoch();
+                TInt length=0;
+                if (status==KErrNone) status=io.file.Size(length);
+                if (status==KErrNone && length!=m_data.size()) status=KErrCorrupt;
+                io.file.Close();
+                TEntry info;
+                if (status==KErrNone) status=io.fs.Entry(part,info);
+                if (status==KErrNone && (info.IsDir() || info.iSize!=m_data.size())) status=KErrCorrupt;
+                if (status==KErrNone) {
+                    // The bytes are now verified. A cancellation may prevent
+                    // publication, but must never erase the only complete copy.
+                    owned=false;
+                    bytes=m_data.size();
+                }
+                tCheck=QDateTime::currentMSecsSinceEpoch();
+                if (status==KErrNone && m_cancel.fetchAndAddOrdered(0)) status=KErrCancel;
+                if (status==KErrNone) {
+                    TInt found=io.fs.Entry(dst,info);
+                    if (found==KErrNotFound) found=io.fs.Entry(old,info);
+                    if (m_cancel.fetchAndAddOrdered(0)) status=KErrCancel;
+                    else if (found==KErrNone) status=KErrAlreadyExists;
+                    else if (found!=KErrNotFound) status=found;
+                    else status=io.fs.Rename(part,dst);
+                    // Keep the original error and request path. A success for
+                    // dst would let the UI process a different person's file.
+                    for (int i=1; status==KErrAlreadyExists && i<=9; ++i) {
+                        if (m_cancel.fetchAndAddOrdered(0)) break;
+                        const QString rescue=rescueName(dest,i);
+                        if (rescue.length()>KMaxFileName) break;
+                        const TPtrC keep(reinterpret_cast<const TUint16*>(rescue.utf16()),rescue.length());
+                        const TInt moved=io.fs.Rename(part,keep);
+                        if (moved==KErrNone) rescued=i;
+                        if (moved!=KErrAlreadyExists) break;
+                    }
+                }
+                if (status==KErrNone) rc=KErrNone;
+                else if (status==KErrCancel) rc=KErrCancel;
+                else if (status==KErrAlreadyExists) rc=KErrGeneral;
+                else if (status==KErrDiskFull || status==KErrCorrupt) rc=KErrDiskFull;
+                else rc=KErrAccessDenied;
+            } catch (...) { status=KErrNoMemory; rc=KErrNoMemory; }
+            const qint64 tCommit=QDateTime::currentMSecsSinceEpoch();
+            try {
+                GLOG(QString("CAPWRITE stages native=1 buffered=%1 open=%2ms write=%3ms flush=%4ms verify=%5ms commit=%6ms status=%7 rescue=%8")
+                    .arg(buffered?1:0).arg(tOpen-t0).arg(tWrite-tOpen).arg(tFlush-tWrite)
+                     .arg(tCheck-tFlush).arg(tCommit-tCheck).arg(status).arg(rescued));
+                if (bytes && rc!=KErrNone)
+                    GLOG(QString("CAPWRITE retained=%1").arg(rescued ? rescueName(m_path,rescued) : m_path+".tmp"));
+            } catch (...) {}
+#else
+            // The host must never truncate another writer's existing .tmp.
+            CaptureTemp f(m_path + ".tmp.XXXXXX");
             if (m_cancel.fetchAndAddOrdered(0) != 0) rc = KErrCancel;
-            else if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+            else if (f.openForBlocks()) {
+                const QString tmp=f.fileName();
                 bool wOk = true;
                 const int chunk = 256 * 1024;
                 for (int off = 0; off < m_data.size() && wOk; off += chunk) {
@@ -164,40 +354,46 @@ protected:
                     if (f.write(m_data.constData() + off, n) != n) { wOk = false; rc = KErrDiskFull; break; }
                 }
                 if (wOk && !f.flush()) { wOk = false; rc = KErrDiskFull; }
-#ifdef Q_OS_SYMBIAN
-                // 根因修复：Symbian Qt4 QFile 为 RFile 后端，handle() 返回 -1；原 ::fsync(-1) 必失败并被误报 KErrDiskFull(-26)。
-                // f.flush() 已调用 RFile::Flush()（真正落盘刷新），随后以 f.error() 和完整大小校验为准，不再调用无效 POSIX fsync。
-#endif
                 if (wOk && f.error() != QFile::NoError) { wOk = false; rc = KErrDiskFull; }
                 const QFile::FileError fe = f.error();
                 f.close();
                 const QFile::FileError feAfter = f.error();   // 审计修复：close 也可能暴露 write/flush 错误
                 bytes = (int)qMin((qint64)m_data.size(), QFileInfo(tmp).size());
                 if (wOk && (fe != QFile::NoError || feAfter != QFile::NoError || QFileInfo(tmp).size() != m_data.size())) { wOk = false; rc = KErrDiskFull; }
+                if (wOk) f.setAutoRemove(false);
                 if (wOk && m_cancel.fetchAndAddOrdered(0) != 0) { wOk = false; rc = KErrCancel; }
                 if (!wOk) {
-                    QFile::remove(tmp);
                     GLOG(QString("CAPWRITE FAILED rc=%1 tmp=%2").arg(errName(rc)).arg(tmp));
                 } else {
-                    // 原片只能新增。若用户文件迟到，不准把它移进回滚链。
-                    if (m_cancel.fetchAndAddOrdered(0) != 0) { rc = KErrCancel; wOk = false; }
-                    else if (QFile::exists(m_path) || QFile::exists(m_path + ".old")) {
-                        const QString rescue = m_path + ".recovered.jpg";
-                        const bool kept = m_cancel.fetchAndAddOrdered(0) == 0
-                            && !QFile::exists(rescue) && QFile::rename(tmp, rescue);
-                        GLOG(QString("CAPWRITE name conflict %1 rescue=%2").arg(m_path).arg(kept ? 1 : 0));
-                        rc = KErrGeneral; wOk = false;
-                    } else if (m_cancel.fetchAndAddOrdered(0) == 0 && QFile::rename(tmp, m_path)) rc = KErrNone;
-                    else { rc = (m_cancel.fetchAndAddOrdered(0) != 0) ? KErrCancel : KErrAccessDenied; wOk = false; }
+                    const bool busy=QFile::exists(m_path) || QFile::exists(m_path+".old");
+                    if (m_cancel.fetchAndAddOrdered(0)) rc=KErrCancel;
+                    else if (!busy && f.rename(m_path)) rc=KErrNone;
+                    else {
+                        rc=busy || QFile::exists(m_path) ? KErrGeneral : KErrAccessDenied;
+                        for (int i=1; rc==KErrGeneral && i<=9 && !m_cancel.fetchAndAddOrdered(0); ++i) {
+                            const QString rescue=rescueName(m_path,i);
+                            if (!QFile::exists(rescue) && f.rename(rescue)) break;
+                            if (!QFile::exists(rescue)) break;
+                        }
+                        GLOG(QString("CAPWRITE retained=%1").arg(f.fileName()));
+                    }
                 }
-                if (!wOk || rc != KErrNone) QFile::remove(tmp);   // 失败：不留 .tmp 垃圾
             } else rc = KErrAccessDenied;
-            if (rc != KErrNone) QFile::remove(tmp);
+#endif
         }
-        GLOG(QString("CAPWRITE %1 bytes=%2 rc=%3 in %4ms").arg(m_path).arg(bytes).arg(rc).arg(QDateTime::currentMSecsSinceEpoch() - t0));   // r33
-        // 写盘完成：回传结果（队列投递到 GUI；带拍照代次，旧一代在引擎侧被丢弃；QPointer 防引擎先行析构导致野指针崩溃）
-        if (m_engine) QMetaObject::invokeMethod((QObject *)m_engine, "onCaptureWritten", Qt::QueuedConnection,
-                                                 Q_ARG(int, m_serial), Q_ARG(QString, m_path), Q_ARG(int, bytes), Q_ARG(int, rc), Q_ARG(int, m_ms));
+        m_data.clear(); // The preview owns its own reference by this point.
+        m_rc = rc; m_resultBytes = bytes;
+        m_resultReady.fetchAndStoreRelease(1);
+        bool posted = false;
+        try {
+            if (m_engine)
+                posted = QMetaObject::invokeMethod((QObject *)m_engine, "onCaptureWritten", Qt::QueuedConnection,
+                               Q_ARG(int, m_serial), Q_ARG(QString, m_path), Q_ARG(int, bytes), Q_ARG(int, rc), Q_ARG(int, m_ms));
+        } catch (...) {}
+        try {
+            GLOG(QString("CAPWRITE %1 bytes=%2 rc=%3 in %4ms posted=%5").arg(m_path).arg(bytes).arg(rc)
+                 .arg(QDateTime::currentMSecsSinceEpoch() - t0).arg(posted ? 1 : 0));
+        } catch (...) {}
     }
 private:
     QByteArray m_data;
@@ -205,7 +401,8 @@ private:
     int m_rc, m_ms;
     int m_serial;
     QPointer<CamEngine> m_engine;
-    QAtomicInt m_cancel;
+    QAtomicInt m_cancel, m_resultReady;
+    int m_resultBytes;
 };
 
 void CamEnginePriv::HandleEvent(const TECAMEvent &e)
@@ -291,8 +488,9 @@ void CamEnginePriv::HandleEvent(const TECAMEvent &e)
         GLOG("ECAM Snapshot event err " + errName(e.iErrorCode));
         const bool recentSnap = (q->m_state == CamEngine::Capturing) || (!capPath.isEmpty() && capClock.elapsed() < 10000);
         if (e.iErrorCode == KErrNone && snap && recentSnap) {
+            // SnapshotDataL may leave after growing order. Close it outside TRAP.
+            RArray<TInt> order;
             TRAPD(es, {
-                RArray<TInt> order;
                 MCameraBuffer &b = snap->SnapshotDataL(order);
                 TDesC8 *dsc = 0;
                 TRAPD(e1, dsc = b.DataL(0));
@@ -302,8 +500,8 @@ void CamEnginePriv::HandleEvent(const TECAMEvent &e)
                     emit q->snapshotReady(small, q->m_captureOrient, capPath);
                 } else GLOG("SNAPSHOT DataL failed " + errName(e1));
                 b.Release();
-                order.Close();
             });
+            order.Close();
             if (es != KErrNone) GLOG("SNAPSHOT fetch failed " + errName(es));
         }
     } else {
@@ -316,35 +514,49 @@ void CamEnginePriv::HandleEvent(const TECAMEvent &e)
 
 void CamEnginePriv::ViewFinderReady(MCameraBuffer &b, TInt err)
 {
-    if (err != KErrNone) {
+    // ECam may supply a null address on error despite the reference ABI.
+    MCameraBuffer *volatile supplied = &b;
+    MCameraBuffer *const buffer = supplied;
+    if (err != KErrNone || !buffer) {
+        if (buffer) { buffer->Release(); ++vfReturned; }
         if (vfErrLogged < 10) { vfErrLogged++; GLOG("VF frame error " + errName(err)); }
-        b.Release();
         return;
     }
-    if (q->m_state != CamEngine::Ready && q->m_state != CamEngine::Capturing) { b.Release(); return; }   // v74：teardown/Opening 的迟到旧帧不得写回新会话
+    if (q->m_state != CamEngine::Ready && q->m_state != CamEngine::Capturing) { b.Release(); ++vfReturned; return; }
+    // A queued notification already owns a complete image. Release this
+    // preview buffer without locking the bitmap heap or copying 640x480.
+    // Still capture uses ImageBufferReady and never goes through this path.
+    if (q->m_vfPaused || q->m_frameNotifyPending.fetchAndAddAcquire(0)) {
+        b.Release(); ++vfReturned; ++vfSkipped; return;
+    }
     bool copied = false;
     CFbsBitmap *bmp = 0;
     WDHOT("VF frame: BitmapL/copy/Release");
     wdVfFrame();
     TRAPD(e1, bmp = &b.BitmapL(0));
+    TSize sz(0,0);
+    TDisplayMode dm=ENone;
     if (e1 == KErrNone && bmp) {
-        TSize sz = bmp->SizeInPixels();
-        TDisplayMode dm = bmp->DisplayMode();
+        sz=bmp->SizeInPixels();
+        dm=bmp->DisplayMode();
         QImage::Format f = QImage::Format_Invalid;
         if (dm == EColor16MU || dm == EColor16MA || dm == EColor16MAP) f = QImage::Format_RGB32;
         else if (dm == EColor64K) f = QImage::Format_RGB16;
-        if (f == QImage::Format_Invalid) {
-            if (!vfBadMode) { vfBadMode = true; GLOG(QString("VF unsupported display mode %1").arg((int)dm)); }
-        } else {
+        if (f != QImage::Format_Invalid && sz.iWidth>0 && sz.iHeight>0 && sz.iWidth<=16384 && sz.iHeight<=16384) {
             QImage &dst = q->m_frameRing[q->m_frameWriteSlot];   // 只写未共享的当前写槽：不覆盖 UI 仍持有的帧，也就不触发隐式 detach
-            if (dst.width() != sz.iWidth || dst.height() != sz.iHeight || dst.format() != f) {
-                dst = QImage(sz.iWidth, sz.iHeight, f);
-            }
             int stride = CFbsBitmap::ScanLineLength(sz.iWidth, dm);
-            uchar *out = dst.isNull() ? 0 : dst.scanLine(0);
+            uchar *out = 0;
+            try {
+                if (dst.width() != sz.iWidth || dst.height() != sz.iHeight || dst.format() != f)
+                    dst = QImage(sz.iWidth, sz.iHeight, f);
+                if (!dst.isNull()) out = dst.scanLine(0);
+            } catch (...) {
+                // No bitmap data lock yet. Drop this frame through the normal Release path.
+                out = 0;
+            }
             const int pitch = out ? dst.bytesPerLine() : 0;
-            const int rowBytes = qMin(stride, pitch);
-            if (out && rowBytes > 0) {
+            const int rowBytes = sz.iWidth * (f==QImage::Format_RGB16 ? 2 : 4);
+            if (out && rowBytes>0 && stride>=rowBytes && pitch>=rowBytes) {
                 bmp->BeginDataAccess();
                 const uchar *src = (const uchar *)bmp->DataAddress();
                 if (src) {
@@ -354,23 +566,23 @@ void CamEnginePriv::ViewFinderReady(MCameraBuffer &b, TInt err)
                 }
                 bmp->EndDataAccess(ETrue);
             }
-            if (!copied) {
-                if (vfErrLogged < 10) { ++vfErrLogged; GLOG("VF copy failed -> drop frame"); }
-            } else {
-                q->m_frames++;
-                if (q->m_frames == 1) {
-                    fpsClock.start();
-                    GLOG(QString("VF first frame %1x%2 displaymode %3").arg(sz.iWidth).arg(sz.iHeight).arg((int)dm));
-                }
-                if (q->m_frames == 30 || (q->m_frames % 600) == 0) {
-                    qint64 ms = fpsClock.elapsed();
-                    GLOG(QString("VF frames=%1 avg fps=%2").arg(q->m_frames).arg(ms > 0 ? (q->m_frames - 1) * 1000.0 / ms : 0.0, 0, 'f', 1));
-                }
-            }
         }
-    } else if (vfErrLogged < 10) { vfErrLogged++; GLOG("VF BitmapL " + errName(e1)); }
-    b.Release();
-    if (!copied) return;
+    }
+    // Return the ECam lease before any diagnostic formatting or Qt signal.
+    b.Release(); ++vfReturned;
+    if (!copied) {
+        if (vfErrLogged<10) {
+            ++vfErrLogged;
+            GLOG(QString("VF copy dropped rc=%1 mode=%2 size=%3x%4")
+                 .arg(e1).arg(int(dm)).arg(sz.iWidth).arg(sz.iHeight));
+        }
+        return;
+    }
+    ++q->m_frames;
+    if (q->m_frames==1)
+        GLOG(QString("VF first frame %1x%2 displaymode %3").arg(sz.iWidth).arg(sz.iHeight).arg(int(dm)));
+    if (q->m_frames>=vfRate.next && !q->m_vfPaused && q->m_state==CamEngine::Ready)
+        vfRate.sample(q->m_frames);
     WDHOT("VF frame: -> window onFrame");
     q->emitFrameReady();
     WDHOT("VF frame: returned to the scheduler");
@@ -396,83 +608,174 @@ void CamEnginePriv::gateTick()
 void CamEnginePriv::ImageBufferReady(MCameraBuffer &b, TInt err)
 {
     WD("ImageBufferReady: buffer ready");
-    if (captureCancelled) { b.Release(); return; }               // 取消后迟到的缓冲区：忽略
-    if (bufferSeen) { GLOG("ImageBufferReady duplicate ignored in same capture"); b.Release(); return; }   // 审计修复：同轮重复缓冲只收一次
+    // ecam.h permits NULL on failure. Reload through a volatile pointer so GCCE
+    // retains the check even though the observer ABI declares a reference.
+    MCameraBuffer *volatile supplied = &b;
+    MCameraBuffer *const buffer = supplied;
+    if (captureCancelled || bufferSeen) { if (buffer) buffer->Release(); return; }
     bufferSeen = true;
-    if (q->m_state != CamEngine::Capturing) { b.Release(); return; }   // 不在拍照状态：忽略
-    capTimer->stop();   // v83：确认是本轮Capturing缓冲后才停45s定时器
-    int rc = err;
+    if (q->m_state != CamEngine::Capturing) { if (buffer) buffer->Release(); return; }
+    // Buffer ownership ends here even when copying the full JPEG runs out
+    // of memory. Keep the capture watchdog until the callback is accounted for.
+    const int serial = q->m_captureSerial;
+    int rc = (!buffer && err == KErrNone) ? KErrGeneral : err;
+    int exifValid = 0;
+    q->lastExpUs = q->lastIso = q->lastBias = 0;
+    q->m_delivered = QSize();
     QByteArray payload;
-    if (err == KErrNone) {
-        TDesC8 *dsc = 0;
-        TRAPD(e1, dsc = b.DataL(0));
-        if (e1 == KErrNone && dsc && dsc->Length() > 0) {
-            q->m_delivered = jpegDims(dsc->Ptr(), dsc->Length());
-            exifExposure(dsc->Ptr(), dsc->Length(), &q->lastExpUs, &q->lastIso, &q->lastBias);
-            if (q->m_hasNextEv) {           // HDR series: next exposure starts settling while this file is written
-                q->m_hasNextEv = false;
-                q->setEv(q->m_nextEv);
-            }
-            payload = QByteArray(reinterpret_cast<const char *>(dsc->Ptr()), dsc->Length());
-        } else rc = e1 ? e1 : KErrGeneral;
-    }
-    b.Release();
+    try {
+        if (rc == KErrNone) {
+            TDesC8 *dsc = 0;
+            TRAPD(e1, dsc = buffer->DataL(0));
+            if (e1 == KErrNone && dsc && dsc->Length() > 0) {
+                q->m_delivered = jpegDims(dsc->Ptr(), dsc->Length());
+                exifValid = exifExposure(dsc->Ptr(), dsc->Length(), &q->lastExpUs, &q->lastIso, &q->lastBias);
+                if (q->m_hasNextEv) {           // HDR series: next exposure starts settling while this file is written
+                    q->m_hasNextEv = false;
+                    q->setEv(q->m_nextEv);
+                }
+                payload = QByteArray(reinterpret_cast<const char *>(dsc->Ptr()), dsc->Length());
+            } else rc = e1 ? e1 : KErrGeneral;
+        }
+    } catch (...) { rc = KErrNoMemory; }
+    if (buffer) buffer->Release();
     q->m_hasNextEv = false;
-    if (rc == KErrNone && !payload.isEmpty()) {
-        if (!jpegSetExifOrientation(payload, q->m_captureOrient))
-            GLOG(QString("CAPTURE orient write FAILED exif=%1").arg(q->m_captureOrient));
+    if (rc == KErrNone && payload.isEmpty()) rc = KErrNoMemory;
+    if (rc == KErrNone) {
+        try {
+            GLOG(QString("CAPTURE exif shot=%1 expUs=%2 iso=%3 bias100=%4 valid=%5")
+                 .arg(q->m_captureSerial).arg(q->lastExpUs).arg(q->lastIso).arg(q->lastBias).arg(exifValid));
+            if (!jpegSetExifOrientation(payload, q->m_captureOrient))
+                GLOG(QString("CAPTURE orient write FAILED exif=%1").arg(q->m_captureOrient));
+        } catch (...) {} // Optional metadata/diagnostics cannot veto the original.
     }
     const int ms = (int)capClock.elapsed();
-    GLOG(QString("CAPTURE buffer err=%1 bytes=%2 ms=%3 requested=%4x%5 delivered=%6x%7 %8 -> %9").arg(errName(rc)).arg(payload.size()).arg(ms)
-         .arg(q->m_capSize.width()).arg(q->m_capSize.height()).arg(q->m_delivered.width()).arg(q->m_delivered.height())
-         .arg(q->m_delivered == q->m_capSize ? "MATCH" : "MISMATCH").arg(capPath));
-    // r33：缓冲一到就把它交给窗口 → 立刻开始 800 宽预览（不再等 4MB 写 SD 卡，省 ~5s）
-    if (rc == KErrNone && !payload.isEmpty())
-        QMetaObject::invokeMethod(q, "imageBufferReady", Qt::QueuedConnection,
-                                  Q_ARG(QString, capPath), Q_ARG(QByteArray, payload));
-    // 写盘移到后台线程：GUI 在写盘期间保持流畅（转圈/负片渐显绝不冻结）
-    q->d->writerHasJpeg = (rc == KErrNone && !payload.isEmpty());
-    CapWriter *w = new CapWriter(payload, capPath, rc, ms, q, q->m_captureSerial);
-    QObject::connect(w, SIGNAL(finished()), w, SLOT(deleteLater()));
-    for (int wi = q->m_writers.size() - 1; wi >= 0; --wi) if (q->m_writers.at(wi).isNull()) q->m_writers.removeAt(wi);   // r100：清掉已结束 writer 的空 QPointer 条目（原来每张照片永久残留一条）
-    q->m_writers.append(w);                      // 引擎登记在途 writer：析构时 wait/delete（deleteLater 后 QPointer 自动变 null）
-    w->start(QThread::NormalPriority);           // r33：写盘改 Normal —— Lowest 曾被 33ms 动画饿到 5 秒多才写完 4MB 到 SD 卡
-    // 审计修复：所有 CapWriter（含错误负载）统一挂 60s 写盘看门狗；正常立即回调会在 onCaptureWritten 停表，异常/启动失败不再无兜底。
-    q->d->writeSerial = q->m_captureSerial; q->d->writeTimer->start(60000);
+    try {
+        if (rc!=KErrNone)
+            GLOG(QString("CAPTURE failure stage=%1 native=%2 rc=%3 serial=%4 open=%5 frames=%6 af=%7 ms=%8")
+                 .arg(err!=KErrNone ? "callback" : "data").arg(err).arg(rc)
+                 .arg(q->m_captureSerial).arg(q->m_openSerial).arg(q->m_frames).arg(int(q->m_afPending)).arg(ms));
+        GLOG(QString("CAPTURE buffer err=%1 bytes=%2 ms=%3 requested=%4x%5 delivered=%6x%7 %8 -> %9").arg(errName(rc)).arg(payload.size()).arg(ms)
+             .arg(q->m_capSize.width()).arg(q->m_capSize.height()).arg(q->m_delivered.width()).arg(q->m_delivered.height())
+             .arg(q->m_delivered == q->m_capSize ? "MATCH" : "MISMATCH").arg(capPath));
+    } catch (...) {}
+    CapWriter *w = 0;
+    writeSerial = serial;
+    writerHasJpeg = false;
+    if (rc == KErrNone) {
+        // The camera thread owns the writer. A short job can already be
+        // finished here; a failed QThread::start has neither flag set.
+        try {
+            for (int i = q->m_writers.size()-1; i >= 0; --i)
+                if (q->m_writers.at(i).isNull()) q->m_writers.removeAt(i);
+            w = new CapWriter(payload, capPath, rc, ms, q, serial);
+            if (w && QObject::connect(w, SIGNAL(finished()), w, SLOT(deleteLater()))) {
+                q->m_writers.append(w);
+                writeTimer->start(60000);
+                w->start(QThread::NormalPriority);
+            }
+        } catch (...) {}
+        if (w && (w->isRunning() || w->isFinished())) {
+            capTimer->stop();
+            writerHasJpeg = true;
+            try {
+                QMetaObject::invokeMethod(q, "imageBufferReady", Qt::QueuedConnection,
+                                          Q_ARG(QString, capPath), Q_ARG(QByteArray, payload));
+            } catch (...) {} // The file-ready path can start the preview later.
+            return;
+        }
+        if (w) {
+            if (!q->m_writers.isEmpty() && q->m_writers.last().data() == w)
+                q->m_writers.removeLast();
+            delete w;
+        }
+        rc = KErrNoMemory;
+        try { GLOG("CAPTURE writer unavailable before file open"); } catch (...) {}
+    }
+    // Do not queue a second task to report an error, especially on low memory.
+    // No writer was started. Preserve driver errors such as KErrNotReady (-18).
+    payload.clear();
+    capTimer->stop();
+    q->onCaptureWritten(serial, capPath, 0, rc, ms);
 }
 
 // 后台写盘完成：置回 Ready、恢复取景器（捕获期间引擎保持 Capturing，防重入）
 void CamEngine::onCaptureWritten(int serial, const QString &path, int bytes, int rc, int ms)
 {
-    if (serial != m_captureSerial) return;          // 旧一代写盘结果：不 emit captured、不动状态
-    if (d->writeSerial == serial) { d->writeTimer->stop(); d->writeSerial = 0; }
+    // Accept only the currently armed writer, once. A repeated completion with
+    // the same capture serial is stale as soon as the first one disarms it.
+    if (m_state != Capturing || serial != m_captureSerial || serial != d->writeSerial ||
+        path != d->capPath) return;
+    d->writeTimer->stop();
+    d->writeSerial = 0;
+    d->writerHasJpeg = false;
     emit captured(path, bytes, rc, ms);
-    if (d->lostDuringWrite) {
-        d->lostDuringWrite = false;
+    if (d->detached.pending()) {
         ++m_captureSerial;
         GLOG(QString("CAPTURE writer after camera loss rc=%1").arg(rc));
-        setState(Failed);
+        finishDetachedWrite();
         return;
     }
-    if (m_state == CamEngine::Capturing) setState(CamEngine::Ready);
-    QMetaObject::invokeMethod(this, "afterCapture", Qt::QueuedConnection);
+    if (m_state != Capturing || serial != m_captureSerial) return;
+    setState(Ready);
+    d->resumeRetried = false;
+    d->resumeTimer->start(0);
+}
+
+void CamEngine::onCaptureWriterFinished()
+{
+    if (m_state != Capturing || !d->writerHasJpeg || d->writeSerial != m_captureSerial)
+        return;
+    // This signal may be much older than the active exposure. Never take a
+    // receipt from a retired instance, even if a file name has been reused.
+    QObject *const source = sender();
+    for (int i = m_writers.size()-1; i >= 0; --i) {
+        CapWriter *const w = m_writers.at(i).data();
+        if (!w || w != source) continue;
+        int bytes, rc, ms;
+        if (w->receipt(m_captureSerial, d->capPath, bytes, rc, ms)) {
+            const QString path = d->capPath;
+            onCaptureWritten(m_captureSerial, path, bytes, rc, ms);
+        }
+        return;
+    }
+}
+
+void CamEngine::finishDetachedWrite()
+{
+    QSize want;
+    const PcamDetachedWrite::Action next = d->detached.take(want);
+    if (next == PcamDetachedWrite::Reopen) open(want);
+    else if (next == PcamDetachedWrite::StayClosed) setState(Closed);
+    else if (next == PcamDetachedWrite::ReportLoss) setState(Failed);
 }
 
 // U8：写盘看门狗。CapWriter 已支持协作取消；这里作废旧代、立即通知 UI 并重建相机，避免永久停在 Capturing/等成片。
 void CamEngine::onWriteTimeout()
 {
     WD("onWriteTimeout");
-    if (m_state != Capturing || (!d->cam && !d->lostDuringWrite)) return;
+    if (m_state != Capturing || (!d->cam && !d->detached.pending())) return;
     if (d->writeSerial != m_captureSerial) return;
+    // A posted result can be waiting behind this timer, even while the
+    // writer is still logging. Read only its published, matching receipt.
+    for (int i=m_writers.size()-1; i>=0; --i) {
+        CapWriter *const w=m_writers.at(i).data();
+        int bytes,rc,ms;
+        if (w && w->receipt(m_captureSerial,d->capPath,bytes,rc,ms)) {
+            const QString path=d->capPath;
+            onCaptureWritten(m_captureSerial,path,bytes,rc,ms);
+            return;
+        }
+    }
     GLOG("CAPTURE write timeout 60 s - cancel writers, invalidate serial and rebuild camera");
     ++m_captureSerial;
     d->writeSerial = 0;
     d->captureCancelled = true;
     for (int i = 0; i < m_writers.size(); ++i) if (m_writers.at(i)) m_writers.at(i)->requestCancel();
     emit captured(d->capPath, 0, KErrTimedOut, 60000);
-    if (d->lostDuringWrite) {
-        d->lostDuringWrite = false;
-        setState(Failed);
+    d->writerHasJpeg = false;
+    if (d->detached.pending()) {
+        finishDetachedWrite();
         return;
     }
     const QSize keep = m_capSize;
@@ -554,6 +857,7 @@ CamEngine::CamEngine(QObject *parent) : QObject(parent),
             m_landScreenMode = land;
         } else GLOG("ORIENT UI screen modes unavailable in constructor");
     }
+    d->zoomPreset = -1;
     d->openTimer = new QTimer(this); d->openTimer->setSingleShot(true);
     d->afTimer = new QTimer(this);   d->afTimer->setSingleShot(true);
     d->capTimer = new QTimer(this);  d->capTimer->setSingleShot(true);
@@ -564,7 +868,11 @@ CamEngine::CamEngine(QObject *parent) : QObject(parent),
     connect(d->vfTimer, SIGNAL(timeout()), this, SLOT(onVfWatch()));
     d->writeTimer = new QTimer(this); d->writeTimer->setSingleShot(true);
     connect(d->writeTimer, SIGNAL(timeout()), this, SLOT(onWriteTimeout()));
-    m_vfLastFrames = 0; m_vfRestarts = 0; m_vfStalled = false;
+    d->prepareTimer = new QTimer(this); d->prepareTimer->setSingleShot(true);
+    connect(d->prepareTimer, SIGNAL(timeout()), this, SLOT(continuePrepare()));
+    d->resumeTimer = new QTimer(this); d->resumeTimer->setSingleShot(true);
+    connect(d->resumeTimer, SIGNAL(timeout()), this, SLOT(afterCapture()));
+    m_vfLastProgress = 0; m_vfRestarts = 0; m_vfStalled = false;
     // v61：CamEngine 会被 moveToThread 到相机线程。gate 已禁用(optVfGate=false)，不再在UI线程创建 CPeriodic；
     // 否则它是绑创建线程的活动对象，随对象跨线程析构/使用不安全。
     d->gateTimer = 0;
@@ -577,20 +885,38 @@ void CamEngine::onVfWatch()
     WD("onVfWatch");
     if (!d->cam || m_state != Ready || !optVf || m_vfPaused || d->gated) return;
     if (m_vfDirect) return;                 // direct viewfinder: the frames never come through us
-    if (m_frames != m_vfLastFrames) { m_vfLastFrames = m_frames; m_vfRestarts = 0; m_vfStalled = false; return; }
-    if (m_vfRestarts >= 5) return;
+    const bool copied=d->vfChecked!=m_frames;
+    d->vfChecked=m_frames;
+    if (d->vfProgress() != m_vfLastProgress) {
+        m_vfLastProgress = d->vfProgress(); m_vfRestarts = 0; m_vfStalled = false;
+        // A busy GUI can leave one notification queued for the whole interval.
+        // Observe it separately. Never clear its ownership or restart ECam.
+        if (copied || !int(m_frameNotifyPending)) d->vfReports=0;
+        else if (d->vfReports<3) {
+            ++d->vfReports;
+            GLOG(QString("VF waiting UI frames=%1 skipped=%2 afId=%3")
+                 .arg(m_frames).arg(d->vfSkipped).arg(m_afPendingAttempt));
+        }
+        return;
+    }
     TInt dispState = 1;
     HAL::Get(HALData::EDisplayState, dispState);
     if (dispState == 0) { GLOG(QString("VF watchdog: display off, skip camera restart (frames total %1)").arg(m_frames)); return; }   // v44：熄屏无帧是正常，别在此时同步 restart 卡死 UI
-    m_vfRestarts++;
-    GLOG(QString("VF watchdog: no frames for 3 s (total %1) - checking the viewfinder").arg(m_frames));
-    WD("VF watchdog ViewFinderActive/StopViewFinder");
+    // A stalled driver may report inactive on the next tick. Only an actual
+    // restart consumes an attempt. Never stop an active, frameless finder.
+    WD("VF watchdog ViewFinderActive");
     if (d->cam->ViewFinderActive()) {
-        m_vfRestarts = 5;   // 抑制每3秒重复日志，等帧恢复后按 frames changed 自动清零
-        m_vfStalled = true;   // v47：导航到静态页 setVfPaused 也会走 StopViewFinder，这里一并拦住
-        GLOG(QString("VF watchdog: active=1 but no frames (total %1) - skip blocking StopViewFinder/restart; UI stays responsive").arg(m_frames));
+        m_vfStalled=true;
+        if (d->vfReports<3) {
+            ++d->vfReports;
+            GLOG(QString("VF watchdog active without progress frames=%1 released=%2 skipped=%3 queued=%4")
+                 .arg(m_frames).arg(d->vfReturned).arg(d->vfSkipped).arg(int(m_frameNotifyPending)));
+        }
         return;
     }
+    m_vfStalled = false;
+    if (m_vfRestarts >= 5) return; // Still detect a frameless active finder after the last attempt.
+    ++m_vfRestarts;
     GLOG(QString("VF watchdog: no frames for 3 s (total %1, active=0) - startVf %2/5").arg(m_frames).arg(m_vfRestarts));
     startVf();
 }
@@ -614,7 +940,7 @@ void CamEngine::onVfGateRestart()
     WD("onVfGateRestart");
     d->gated = false;
     if (!d->cam || m_state != Ready || !optVf || m_vfPaused) return;
-    m_vfLastFrames = m_frames; m_vfRestarts = 0;
+    m_vfLastProgress = d->vfProgress(); m_vfRestarts = 0;
     startVf();
 }
 
@@ -627,6 +953,7 @@ void CamEngine::setVfPaused(bool on)
         return;
     }
     m_vfPaused = on;
+    d->vfRate.reset();
     if (!d->cam || !optVf) return;
     if (on) {
         WD("setVfPaused: StopViewFinder");
@@ -634,7 +961,7 @@ void CamEngine::setVfPaused(bool on)
         else if (d->cam->ViewFinderActive()) d->cam->StopViewFinder();
         GLOG(QString("VF paused (frames so far %1)").arg(m_frames));
     } else if (m_state == Ready && !d->gated) {
-        m_vfLastFrames = m_frames; m_vfRestarts = 0;
+        m_vfLastProgress = d->vfProgress(); m_vfRestarts = 0;
         bool ok = startVf();
         d->vfTimer->start();
         GLOG(QString("VF resume watchdog active=%1").arg(d->vfTimer->isActive() ? 1 : 0));
@@ -645,12 +972,20 @@ void CamEngine::setVfPaused(bool on)
 
 CamEngine::~CamEngine()
 {
-    blockSignals(true);   // r125-n8：析构中 teardown emit captured 会回调已析构一半的窗口（尤其 Capturing 时退出）→ 先断信号
+    blockSignals(true);   // v1.22 r120 修订：析构中 teardown emit captured 会回调已析构一半的窗口 → 先断信号
     if (d->gateTimer) { d->gateTimer->Cancel(); delete d->gateTimer; d->gateTimer = 0; }
-    // 退出安全：等在途写盘线程跑完再收掉。放在 teardown() 之前——teardown 自增代次后旧 writer 的结果已无意义。
+    // The owner thread can quit before the queued receipt. Let only the active
+    // copied original finish, within the application's existing exit deadline.
+    const bool keepOriginal = m_state == Capturing && d->writerHasJpeg &&
+                              d->writeSerial == m_captureSerial;
     for (int i = 0; i < m_writers.size(); ++i) {
         CapWriter *w = m_writers.at(i).data();
-        if (w) { if (w->isRunning()) { w->requestCancel(); w->wait(); } delete w; }
+        if (!w) continue;
+        if (w->isRunning()) {
+            if (!keepOriginal || !w->matches(m_captureSerial, d->capPath)) w->requestCancel();
+            w->wait();
+        }
+        delete w;
     }
     m_writers.clear();
     teardown();
@@ -661,6 +996,7 @@ void CamEngine::setState(State s)
 {
     if (m_state == s) return;
     m_state = s;
+    d->vfRate.reset();
     if (s == Failed) emit errorText(m_lastError);   // v57：失败文本随信号送UI
     static const char *names[] = { "Closed", "Opening", "Ready", "Capturing", "Failed" };
     GLOG(QString("STATE %1").arg(names[s]));
@@ -678,10 +1014,14 @@ void CamEngine::fail(const QString &what, int err)
 void CamEngine::teardown(bool keepWrite)
 {
     d->openTimer->stop(); d->afTimer->stop(); d->capTimer->stop(); d->vfTimer->stop();
+    d->prepareTimer->stop();
+    d->prepare.reset();
+    d->resumeTimer->stop();
     if (!keepWrite) {
         ++m_captureSerial;
         d->writeTimer->stop(); d->writeSerial = 0;
-        d->lostDuringWrite = false;
+        d->detached.reset();
+        d->writerHasJpeg = false;
         for (int i = 0; i < m_writers.size(); ++i)
             if (m_writers.at(i)) m_writers.at(i)->requestCancel();
     }
@@ -719,17 +1059,39 @@ void CamEngine::teardown(bool keepWrite)
     WD("teardown done");
 }
 
+// Queued to the camera thread only. The QThread QObject lives in the UI
+// thread, so queuing quit() to it would stall behind the UI's bounded wait.
+// If the JPEG outlived ECam, keep the event loop available for its receipt
+// during the caller's existing 250 ms grace interval. The caller then quits.
+void CamEngine::shutdownForExit()
+{
+    if (m_state == Capturing && d->writerHasJpeg && d->writeSerial == m_captureSerial &&
+        !d->detached.pending()) {
+        // The original is independent of ECam. Release the camera now, without
+        // cancelling its file or synthesizing a second terminal notification.
+        d->detached.detach();
+        d->captureCancelled = true;
+        teardown(true);
+    }
+    close();
+    if (d->detached.pending()) return;
+    QThread::currentThread()->quit();
+}
+
 void CamEngine::close()
 {
+    if (d->detached.deferClose()) return;
     teardown();
     setState(Closed);
 }
 
 void CamEngine::open(const QSize &wantSize)
 {
+    if (d->detached.deferOpen(wantSize)) return;
     if (d->cam) teardown();
     m_want = wantSize;
-    m_frames = 0; d->vfErrLogged = 0; d->vfBadMode = false;
+    m_frames = 0; d->vfErrLogged = 0;
+    d->vfReturned = d->vfSkipped = d->vfReports = d->vfChecked = 0;
     m_frame = QImage();          // r115：新一代相机：清掉上一代的最后一帧（否则 Ready→首帧 ~236ms 会闪旧画面）
     for (int i = 0; i < 3; i++) m_frameRing[i] = QImage();
     m_frameWriteSlot = 0;        // 新一代相机从槽0重新开始；旧待处理信号仍有自己的 QImage 共享引用，不受清槽影响
@@ -779,12 +1141,11 @@ void CamEngine::onOpenTimeout()
 void CamEngine::onLost(int serial)
 {
     if (serial != m_openSerial) return;   // 旧一代相机的异步事件：不得作用于新相机
-    if (m_state == Closed) return;
+    if (!d->cam || m_state == Closed || d->detached.pending()) return;
     m_lastError = "camera taken by another app";
-    if (d->lostDuringWrite) return;
     if (m_state == Capturing && d->writerHasJpeg && d->writeSerial == m_captureSerial &&
         d->writeTimer->isActive()) {
-        d->lostDuringWrite = true;
+        d->detached.detach();
         d->captureCancelled = true;   // JPEG 已脱离 ECam，禁止重复取消回执
         GLOG("CAMERA LOST after buffer -> release ECam, keep writer");
         teardown(true);
@@ -819,7 +1180,7 @@ void CamEngine::onPowered(int serial)
 {
     WD("onPowered: info/sizes/settings");
     if (serial != m_openSerial) return;   // 旧一代相机的异步事件：不得作用于新相机
-    if (!d->cam || m_state != Opening) return;
+    if (!d->cam || m_state != Opening || d->prepare.current(serial)) return;
     CCamera *cam = d->cam;
     TCameraInfo ci; cam->CameraInfo(ci);
     d->fmt = (ci.iImageFormatsSupported & CCamera::EFormatExif) ? CCamera::EFormatExif : CCamera::EFormatJpeg;
@@ -958,27 +1319,39 @@ void CamEngine::onPowered(int serial)
         if (i != pick) order << i;
 #endif
     }
-    TInt pe = KErrGeneral; int used = -1;
-    for (int k = 0; k < order.size() && k < 4 && used < 0; k++) {
-        int i = order[k];
-        for (int tries = 0; tries < 5; tries++) {
-            WD("onPowered: PrepareImageCaptureL");
-            TRAP(pe, cam->PrepareImageCaptureL(d->fmt, m_sizeIdx[i]));
-            WD("onPowered: PrepareImageCaptureL returned");
-            GLOG(QString("PREPARE %1x%2 idx %3 try %4 -> %5").arg(m_sizes[i].width()).arg(m_sizes[i].height())
-                 .arg(m_sizeIdx[i]).arg(tries).arg(errName(pe)));
-            if (pe != KErrNotReady && pe != KErrInUse) break;
-            waitMs(500);
-            if (serial != m_openSerial || !d->cam || m_state != Opening) return;   // closed/reopened while waiting
+    d->prepare.begin(serial, order, KErrGeneral);
+    continuePrepare();
+}
+
+void CamEngine::continuePrepare()
+{
+    // Never spin a nested Qt event loop from an ECam setup callback. A close
+    // or loss stops the timer, clears the plan and releases the camera.
+    if (!d->cam || m_state != Opening || !d->prepare.current(m_openSerial)) return;
+    CCamera *cam = d->cam;
+    int used = -1;
+    while (d->prepare.index() >= 0) {
+        const int i = d->prepare.index();
+        WD("onPowered: PrepareImageCaptureL");
+        TRAPD(pe, cam->PrepareImageCaptureL(d->fmt, m_sizeIdx[i]));
+        WD("onPowered: PrepareImageCaptureL returned");
+        GLOG(QString("PREPARE %1x%2 idx %3 try %4 -> %5").arg(m_sizes[i].width()).arg(m_sizes[i].height())
+             .arg(m_sizeIdx[i]).arg(d->prepare.attempt()).arg(errName(pe)));
+        if (pe == KErrNone) { used = i; break; }
+        const bool temporary = (pe == KErrNotReady || pe == KErrInUse);
+        d->prepare.failed(pe, temporary);
+        if (temporary) {
+            d->prepareTimer->start(500);
+            return;
         }
-        if (pe == KErrNone) used = i;
     }
-    if (used < 0) { fail("prepare", pe); return; }
+    if (used < 0) { fail("prepare", d->prepare.lastError()); return; }
+    d->prepare.reset();
     m_capSize = m_sizes[used];
     TRAP_IGNORE(cam->SetJpegQuality(m_jpegq));
     GLOG(QString("JPEG quality set %1 -> %2").arg(m_jpegq).arg(cam->JpegQuality()));
     m_vfStalled = false;
-    if (optVf && !m_vfPaused) { startVf(); m_vfLastFrames = 0; m_vfRestarts = 0; d->vfTimer->start(); }   // v47：paused意图跨teardown不清
+    if (optVf && !m_vfPaused) { startVf(); m_vfLastProgress = d->vfProgress(); m_vfRestarts = 0; d->vfTimer->start(); }   // v47：paused意图跨teardown不清
     // 尝试启用相机快照：拍照瞬间给一张 480×360 JPEG 小图（实际拍摄像素，不是取景帧）；不支持则安静跳过
     if (!d->snap && d->cam) {
         TRAPD(es, d->snap = CCamera::CCameraSnapshot::NewL(*d->cam));
@@ -1034,6 +1407,7 @@ bool CamEngine::startVf()
         optDirect = false;
     }
     m_vfDirect = false;
+    d->vfRate.reset();
     WD("StartViewFinderBitmapsL");
     TRAPD(e, d->cam->StartViewFinderBitmapsL(s));
     WD("StartViewFinderBitmapsL returned");
@@ -1047,9 +1421,9 @@ void CamEngine::afterCapture()
     WD("afterCapture: ViewFinderActive");
     if (optVf && !m_vfPaused && !d->gated && !d->cam->ViewFinderActive()) {
         GLOG("VF inactive after capture - restarting");
-        if (!startVf()) {
-            waitMs(300);
-            if (d->cam && m_state == Ready && optVf && !m_vfPaused && !d->gated) startVf();   // v46：重入后重新检查暂停/gate
+        if (!startVf() && !d->resumeRetried) {
+            d->resumeRetried = true;
+            d->resumeTimer->start(300);
         }
     }
     WD("afterCapture done");
@@ -1059,7 +1433,11 @@ void CamEngine::afterCapture()
 void CamEngine::applyAll()
 {
     setFlash(m_flash); setWb(m_wb); setScene(m_scene); setIso(m_iso); setEv(m_ev);
-    setFocusRange(m_focusRange); setZoom(m_zoom); setImageAdjust(m_bright, m_contrast, m_sat);
+    setFocusRange(m_focusRange);
+    const int zoom = d->zoomPreset >= 0 ? d->zoomPreset : m_zoom;
+    d->zoomPreset = -1;
+    setZoom(zoom);
+    setImageAdjust(m_bright, m_contrast, m_sat);
     if (m_afLight >= 0) setAfLight(m_afLight);
 }
 
@@ -1128,16 +1506,32 @@ void CamEngine::setFocusRange(int range)
     GLOG(QString("SET focusRange 0x%1").arg(range, 0, 16));
 }
 
-void CamEngine::setZoom(int z)
+int CamEngine::setZoom(int z, int *applied)
 {
+    if (applied) *applied = -1;
+    if (!d->cam) return KErrNotReady;
     if (z < 0) z = 0;
-    if (m_maxZoom <= 0) { m_zoom = 0; return; }   // r67：不支持数字变焦 → 不下发非法值
+    if (m_maxZoom <= 0) {
+        m_zoom = 0;
+        if (applied) *applied = 0;
+        return z == 0 ? KErrNone : KErrNotSupported;
+    }
     if (z > m_maxZoom) z = m_maxZoom;
-    m_zoom = z;
-    if (!d->cam) return;
     WD("SetDigitalZoomFactorL");
     TRAPD(e, d->cam->SetDigitalZoomFactorL(z));
-    if (e != KErrNone) GLOG(QString("SET zoom %1 -> %2").arg(z).arg(errName(e)));
+    if (e != KErrNone) {
+        // No readback on the normal drag path, no retry. Never cache a rejected target.
+        const int actual = m_state == Ready ? d->cam->DigitalZoomFactor() : -1;
+        if (actual >= 0 && actual <= m_maxZoom) {
+            m_zoom = actual;
+            if (applied) *applied = actual;
+        }
+        GLOG(QString("SET zoom %1 -> %2 read=%3").arg(z).arg(errName(e)).arg(actual));
+        return e;
+    }
+    m_zoom = z;
+    if (applied) *applied = z;
+    return KErrNone;
 }
 
 void CamEngine::setJpegQuality(int qv)
@@ -1205,9 +1599,14 @@ void CamEngine::emitFrameReady()
     if (m_frameNotifyPending.testAndSetAcquire(0, 1)) {
         // 成功占用单飞名额后：把“当前写槽”浅引用给 m_frame/信号（不拷贝像素），UI消费完才会再放行下一帧；
         // 随后轮换写槽，下一帧写到独立槽，UI持有的旧槽不会被 scanLine() 修改，避免每帧隐式 detach 分配/深拷贝。
-        m_frame = m_frameRing[m_frameWriteSlot];
-        emit frameReady(m_frame);
-        m_frameWriteSlot = (m_frameWriteSlot + 1) % 3;
+        try {
+            m_frame = m_frameRing[m_frameWriteSlot];
+            m_frameWriteSlot = (m_frameWriteSlot + 1) % 3;
+            emit frameReady(m_frame);
+        } catch (...) {
+            // A failed queued notification has no UI acknowledgement.
+            m_frameNotifyPending.fetchAndStoreRelease(0);
+        }
     }   // v64：UI未处理上一帧就不再排新帧（写槽保持不动，期间新帧只覆盖未共享的同一写槽）
 }
 
@@ -1308,6 +1707,7 @@ bool CamEngine::capture(const QString &path, int exifOrientation)
     if (!d->cam || m_state != Ready) return false;
     ++m_captureSerial;               // 新拍照代次：拍照前自增，本次 ImageBufferReady 的新 writer 拿到新值；旧 writer 结果作废
     m_captureOrient = (exifOrientation >= 1 && exifOrientation <= 8) ? exifOrientation : 1;
+    d->resumeTimer->stop();  // a pending viewfinder retry belongs to the previous shot
     d->capPath = path;
     d->captureCancelled = false;
     d->bufferSeen = false;
@@ -1332,7 +1732,7 @@ void CamEngine::onCaptureTimeout()
     m_hasNextEv = false;
     d->captureCancelled = true;          // 取消后忽略迟到的 ImageBufferReady
     d->cam->CancelCaptureImage();
-    // v83：超时不再先 setState(Ready)/afterCapture()（后者 waitMs 会重入事件循环，用户可抢拍，旧相机缓冲会冒充新照）。
+    // v83：超时不再先 setState(Ready)/afterCapture()（避免用户抢拍，旧相机缓冲冒充新照）。
     // 先通知UI超时（仍保持Capturing），然后在同一相机线程调用栈内立刻 close+open 强制重建；旧相机/旧缓冲彻底作废后才对UI发布Closed/Opening。
     emit captured(d->capPath, 0, KErrTimedOut, 45000);
     const QSize keep = m_capSize;
@@ -1363,7 +1763,15 @@ void CamEngine::camCmd(int op, int a, int b, int c, int d, const QString &s)
     case CmdSetFlash: setFlash(a); break;
     case CmdSetScene: setScene(a); break;
     case CmdSetFocusRange: setFocusRange(a); break;
-    case CmdSetZoom: setZoom(a); emit zoomApplied(a, m_zoom); break;   // v71/v73：处理完才回执下一档
+    case CmdSetZoom: {
+        // The UI sends its settings before CmdOpen. Only a preset, never a stale drag,
+        // may be staged while closed. Every command completes with exactly one receipt.
+        if (!b && !this->d->cam) this->d->zoomPreset = qMax(0, a);
+        int applied = -1;
+        const int status = setZoom(a, &applied);
+        emit zoomApplied(a, applied, status, b);
+        break;
+    }
     case CmdSetJpegQuality: setJpegQuality(a); break;
     case CmdSetImageAdjust: setImageAdjust(a, b, c); break;
     case CmdSetAfLight: setAfLight(a); break;

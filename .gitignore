@@ -15,3 +15,13 @@ Pcam_installer.pkg
 Pcam_stub.pkg
 Pcam_template.pkg
 app_zh.pkg
+moc_*.cpp
+qrc_*.cpp
+Pcam_resource.rc
+__pycache__/
+*.pyc
+*.key
+*.cer
+*.pem
+*.pfx
+*.p12
