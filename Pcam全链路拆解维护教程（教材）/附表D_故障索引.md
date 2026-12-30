@@ -1,163 +1,208 @@
 # 附表 D 故障索引
 
-> 从症状出发的快速检索表。只列通用问题与排查路径，不写历史产品版号。详细原理读对应章节；不要只看一条就下结论。
+先记录机型、包哈希、手机时间、方向、页面、操作和实际文件状态，再按症状查表。命令入队、驱动回调、写完、投递通知、界面接收和画面显示属于不同检查点。缺一行先确认本包有无此日志、日志开关和轮换范围。
 
-## D.1 启动/运行环境
+**快速入口**　启动和取景看 D.1–D.2，拍摄失败和对焦看 D.3–D.4，调参看 D.5，成片与调色看 D.6，滑动、删图和看图看 D.7，转屏与按键看 D.8，日志和包看 D.9。D.10 提供多步复现组合。
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| 应用无法安装 | 包机型/签名/旧版同UID/程序管理占用 | 808包不能装N8，反之亦然；停发的外置LUT安装器先卸载；核对包哈希/大小 |
-| 安装报更新失败 | UID冲突/旧组件残留 | 程序管理卸载Pcam_LUTs/旧Pcam后重装；同UID升级应正常；备份数据 |
-| 启动黑屏/卡启动 | `STARTUP`日志、`STATE Opening/Failed`、`FAIL` | 原生打开失败/资源缺失/运行库不匹配；日志看卡在哪一步 |
-| 打开失败提示错误 | `ERROR/FAIL`、`onPowered`、`info/sizes/ADV/ROI` | 异常错误码、准备失败、levers问题；查是否baseline fallback重试；别先重装 |
-| 启动慢 | STARTUP耗时、日志每一步 | 首次资源/LUT/字体/首帧；对比正常日志找哪段异常；不是“加延时”能治 |
-| 退出卡住 | 无 `exit rc`、WD、线程日志 | 高负载解码/NR/写盘未结束，退出wait无超时（有意的安全取舍）；已知风险见第14章 |
+## D.1 启动、安装与退出
 
-## D.2 相机/取景
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| 安装被拒或提示更新失败 | 机型、UID、签名、手机日期、Qt 依赖、安装器完整提示 | 两机共用 `0xE0DC0A03`，按安装包实际签名、依赖与[四包摘要](<../SHA256SUMS.txt>)核验，详见第 03、15 章 |
+| 启动黑屏且缺少启动记录 | `logEnabled`、`pcam.log` 时间和路径、运行库 | 先排除日志关闭和存储不可写。比较运行前后时间，核实安装包与依赖。缺启动记录本身不能证明进程崩溃 |
+| 启动出现错误 | `STATE Opening`、`Failed`、`onPowered`、`PREPARE` | 按申请相机、上电、准备尺寸和取景逐段查第一个错误码，留意是否有后续自动恢复 |
+| 竖握冷启动，按钮停在半途 | 首次绘制、Ready、`VF first frame` 与方向事件 | 相机未就绪或无帧应显示终点。已有取景后再转向作对照。旧日志没有完整记录半截按钮画面，建议视频与时钟对照 |
+| 启动慢，重新启动却快 | 首次资源、字体、LUT 列表、第一张最新缩略图、首帧 | 分别测冷启动和缓存命中。目录首次扫描仍有代价。不要把到首帧的时间当作所有按钮可操作的时间 |
+| 808 窗口已出现，点库还没有页面 | 启动快照、目录恢复、`m_startupOpen`、前后台和最后一次请求 | 与字体注册并行准备目录、LUT 和卡片。等恢复收尾后只处理仍有效的请求。退后台会取消。15 秒是请求停止的时刻，系统读写可能更晚返回 |
+| 退出很久、结束后设置没留下 | `EXIT`、`beginDrain`、`exitWaitThread`、`CapWriter`、`SettingsWriter` | 按线程检查保存、解码、相机、日志和设置的等待。各自有上层有界保护，个别内层调用仍可能阻塞。`wd.cpp` 是占位实现，退出码零也不能保证照片都已提交 |
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| 相机永远打不开/一直Opening | `STATE/OPEN/FOREGROUND`、m_openPending逻辑 | 状态pending卡死；后台切换时序；旧Opening清/置pending错误；查代码04/16与日志 |
-| 后台回来没相机 | FOREGROUND、STATE Closed/Opening/Ready、`openSize...` | closeEngines/Restart未恢复；回前台250ms openEngine；检查snapshot/pending/实际状态 |
-| 后台仍在拍照/对焦 | FOREGROUND、AF start/STOP | 后台Ready副作用/afRelock未guard；检查后提前台/afRetargetStart guard |
-| 取景黑屏/无帧 | `VF start bitmaps ... error`、`VF first frame`、VF frames avg fps、surf | VF启动失败/暂停未恢复/相机未Ready/旧帧被清/绘制异常；检查`setVfPaused/resumeVf/wasVfPausedPage` |
-| 取景卡住不刷新 | VF frames/fps、WD、CPU负载 | 高负载/事件循环阻塞；实时LUT预览/NR/图库；检查`frameConsumed`/ack/帧队列 |
-| 切回主界面闪旧画面 | 日志SURF/帧日志；代码`wasVfPausedPage/onFrame` | 离开静态页旧帧未清/旧缓存未失效；camera Opening清帧；所有曾暂停页返回都清 |
-| 提示“相机未就绪，已取消拍摄” | `SHOOT ABORTED`、state/devBusy/devPending | 倒计时/对焦等待结束恰逢相机非Ready/冲洗busy；不能忽略，查什么占用/何时恢复 |
-| 启动后尺寸不是预期 | `OPEN want/INFO/SIZES/PREPARE/RESIZE` | 保存/自动尺寸/能力过滤/尺寸校正失败；检查resFor/m_capSizeSnap |
-| ND/闪光/对焦档等不生效 | `SET ... readback`、能力位、`applyAll` | 不支持值/未重放/能力门控；init残留值；查第05/08章 |
-| 相机Failed后反复重试 | STATE Failed、FALLBACK日志 | baseline lever fallback/tries；若持续失败查原生错误而非无限重试 |
+细读[第 3 章](03_构建、签名、安装与四包.md)、[第 4 章](04_启动、相机线程与生命周期.md)、[第 14 章](14_并发、稳定性与风险分级.md)。
 
-## D.3 快门/拍照/文件
+## D.2 相机与取景
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| 按快门没反应 | RELEASE/surf/pid、SHOOT ABORTED、m_af、pending | 相机非Ready/正在打开/拍照在途/冲洗busy/存储占用/倒计时已开；按代码路径逐项查 |
-| 快门按了在等不拍 | AF日志、`m_shootAfterAf/m_af` | 正等待对焦完成（m_af==1）；若AF永不回来看AF timeout/OptimalFocus |
-| 拍照后一直保存/无结果 | STATE Capturing、CAPTURE buffer、CAPTURE timeout、writer | 45s超时/写盘失败/取消；看后续Closed/Opening/Ready与captured err |
-| 拍照超时后异常/串拍 | CAPTURE timeout、STATE顺序、旧buffer | 历史修复：超时先timeout通知不Ready、同线程close/open；若仍现查是否旧包/其它路径仍waitMs |
-| 拍完不进冲洗页 | m_devPending、captured err、LUT适用 | 写盘失败错误路径清pending；LUT无效/像素超12MP/未开；看日志DEV/LUT |
-| 提示SD卡已满/内存已满 | STORE dir/sdFree/eFree、free检查 | 20MB余量；卡满回退E；E满拒拍；固定卡不自动回退；USB占用storageBlocked |
-| 文件名异常/DCM编号错 | CAPTURE路径、m_fileNo、双盘exists | 4位回绕/查重；派生文件遗留低概率；看日志生成路径 |
-| 拍完照片打不开/花 | CAPTURE buffer err/MISMATCH、写盘rc、文件大小 | 缓冲错误/写盘不完整/尺寸不符/存储卡问题；备份坏文件并保留日志 |
-| 成片方向错/竖拍横 | SHOT ORIENT、EXIF日志、jpegmeta | SENSOR方向/EXIF写入/显示规则（冲洗页不随EXIF旋转是产品设定）；成片方向回拷历史项 |
-| 存储卡照片和E盘照片冲突 | STORE/CAPTURE路径、双盘 | 自动优先F，满/无卡E；双盘同名查重；排查用户手动复制导致同名 |
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| 一直 Opening，或回前台仍 Closed | `FOREGROUND`、`STATE`、`m_openPending`、`openEngine`、`closeEngines` | 808 先查 `startCameraOwner` 是否启动成功，线程未启动不能交接相机。再按顺序排出打开和关闭命令。不把本地快照当成相机线程已执行的结果。若已按快门，另查延后关闭 |
+| 被其他应用抢走后打开失败 | `camera taken by another app`、`m_postLossRecovery`、`m_triedBaseline` | 丢失相机后的单次恢复和普通打开失败的参数降级应分别计数。查确切设备错误，勿无限重试 |
+| 退后台后仍有相机记录 | `m_closeAfterCapturePending`、`BG_CAPTURE terminal`、`AF result ignored` | 已交给设备的拍摄可能在后台安全结束。核对是否另发新命令。迟到的对焦结果不应响铃或启动新对焦 |
+| Ready 但一直提示正在启动传感器 | 页面、`VF paused`、`VF resumed`、`VF first frame`、`m_resumeT` | 若无首帧，查 `setVfPaused` 和 `resumeVf`。N8 选项页可能暂停。若首帧已到，查主线程绘制、LUT 和最新缩略图 |
+| 滚轮在动，取景像照片一样静止 | `onFrame`、`frameConsumed`、`m_frameNotifyPending`、`m_optTrans` | 用移动主体区分短转场底图复用与实时调参持续停帧。808 的选项页应继续更新，N8 另查暂停策略。核对帧序号和通知是否只有发出没有消费 |
+| 画面短暂破碎、旧图闪回 | `SURF`、当前照片路径、`m_frameRing`、`m_frameSnap`、重绘范围 | 记录页面、方向、时刻和外部视频。查帧槽复用、离页旧图、过期缩略图、长名滚动裁剪。日志难以单独证明物理屏幕撕裂 |
+| 取景很卡但驱动帧计数高 | `VF` 帧统计、`RSP paint`、转场准备和最大帧间隔 | 分开测取景采集、界面绘制和显示。用同场景切换实时 LUT、直方图及调参状态作对照 |
+| 刚拍完，素材库按钮仍是上张 | `m_railLatestHint`、`m_railLatestPrevHint`、`m_railDec`、`onRailDecDone` | 808 还要查 `m_railIndex` 对应的最新路径查询。对照保留选项和最终路径。异步解码尚未完成与旧任务覆盖是两种问题。测试新拍、只留成片、删除最新一张、重进图库 |
 
-## D.4 对焦/AF
+细读[第 5 章](05_CamEngine与相机硬件接口.md)和[第 16 章](16_故障案例与排查实训.md)的 16.2、16.3 和 16.10 节。
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| 点按不绿/一直对焦 | AF start、OptimalFocus、AF timeout、m_af | 低光低反差、物体太近/焦段限制、ROI未设/被拒、原生失败、旧结果被代次丢 |
-| 红框很久/用户说一直红 | AF FAILED、重试策略（808单次/N8阶梯）、m_afRetry | 808失败结束正常；N8会用Normal/Hyper兜底；低光可开辅助灯/换纹理点 |
-| 成功后拍仍是糊 | AF LOCKED日志、焦点距离、变焦/拍后复位 | 锁住后被变焦/拍摄后状态误清或未重新确认；用户手抖/场景变化；看是否旧锁残留 |
-| 拍前对焦失败仍拍 | `AF failed (shoot pending) -> capture after official 100ms delay` | 设计如此：失败不重找，约100ms后强制拍当前；若用户不满应改产品策略而非当成bug |
-| 连点/抢占后旧点结果覆盖 | `AF preempt/retarget/pending`、stale日志 | 300ms排空/attempt拦截；乱加/删延时/guard会制造旧结果污染；不要伪造绿框 |
-| 变焦后AF异常/不重对 | `AF locked kept across zoom`、`cancelAfForZoomChange`、ZOOM日志 | 已锁保留/在飞撤销的设计；看m_af状态分支、变焦是否结束、shootAfter承诺 |
-| 辅助灯不亮/常亮/抢眼 | m_afLight、afLightDesired、SET afLight readback | 设置开关/夜景模式/临时灯恢复；说明文案旧说法与实际不同；不是单纯硬件坏 |
-| N8对焦完全对不上 | 能力日志ROI supported=0x0、N8 retry日志 | N8无ROI，走兜底；不要把808点ROI方案照搬；检查RD/退回重试是否被误删 |
-| 808想用N8兜底/两者行为不一致 | 日志/构建宏；第07章 | 808走官方单次，N8兜底是不同的有意设计；不能混刷/混源码 |
-| 预对焦/拍后一直等对焦 | afRelock计时、m_af、shootAfter | 900ms/600ms延迟、m_af==1未结、afterAfCapture未触发；检查队列/时间 |
+## D.3 快门、原片与存储
 
-## D.5 变焦/参数/设置
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| 点快门无反应 | `INPUT guard`、`RELEASE`、`SHOOT ABORTED`、`m_captureCmdPending` | 先看事件是否到达、页面与热区，再看相机就绪、倒计时、调整面板、存储、对焦和已有拍摄。808 再查 `SHOT names` 与命令投递结果，拒绝入队后应解锁 |
+| 快门后迟迟未拍 | `m_shootAfterAf`、`m_afShotPending`、`afterAfCapture` | 确认正在等哪个对焦尝试及回调，还是已经发出采集。等待对焦与等待 JPEG 是两段 |
+| 相机未就绪，已取消拍摄 | `STATE`、`SHOOT ABORTED`、当前页面与倒计时 | 在倒计时或对焦结束时重新检查有无重开、切后台、冲图和其他任务。不要把拒拍改成无条件补拍 |
+| 采集后报 −18，原片为零字节 | `CAPTURE failure stage`、`native`、`rc`、`serial`、`open`、`frames`、`af` | `callback` 是原生回调报告错误，`data` 是取图阶段失败。没有可写数据或线程无法启动时直接回报结果。仅凭 `CAPWRITE` 行可继承上游错误。USB 恢复约 20 秒后出现过一次 −18，尚未证实因果 |
+| 跳过一个文件号，稍后才有照片 | 首拍路径、808 的 `m_recovery`、N8 的 `m_retrySource` 和 `m_captureRetry`、新 Ready 与新首帧 | 匹配首次前台拍摄，−18、零字节且无不允许补拍的状态才有资格。最多一次，时间晚于首次按下。分别记录首拍与补拍 |
+| 失败后没有再次拍摄 | `mayRetry`、`cancelPendingRetry`、808 的 `PcamCaptureRecovery`、N8 的 `m_retryAwaitOpen` 和 `m_retryFrameChecks` | 前后台切换、路径不符、已有预览、取消删除、新触摸、调整或倒计时都可能阻止待发补拍。位图取景在新 Ready 后 1,100 ms 检查，必要时再查四次，每次 250 ms。直接取景不等位图 |
+| 一直显示保存或超时后下一张异常 | `CAPTURE buffer`、`CAPTURE timeout`、`onCaptureWritten`、`onCaptureTimeout` | 区分等图约 45 秒和等写入约 60 秒。808 先对照 `CAPWRITE` 的 `posted` 和 `CapWriter::receipt` 的序号、路径。通知已投递不证明已消费。检查旧请求终态及重新打开是否早于新请求。保留未完成文件，勿测试性覆盖 |
+| 刚拍完切后台，只有原片 | `FOREGROUND`、`BG_CAPTURE terminal`、`SHOT_BG`、`CAPWRITE` | 在途拍摄延后关闭，仍走后台终态时优先保原片并跳过 LUT。回前台时再看原片实存。前台未进冲图另查 `lutApplies` 和像素限制 |
+| 存储卡满、提示内存已满或不能拍 | `STORE`、`sdFree`、`eFree`、`kMinFree`、`storageBlocked` | 快门路径预留 20 MiB。自动存储和固定卡策略不同，固定卡不可写应提示。USB 占用、目录不可建、存储空间和运行内存分开查 |
+| 编号冲突、文件少了一张 | `m_fileNo`、捕获绝对路径、两卷同名、`.old`、`.tmp`、`_LUT` | 先列出两个卷实际文件，再看素材库按名称合并。808 在 `shotnames_p.h` 先试 8 个候选再建位图。另查 `.nr0`、预占的 `.tmp`、独占创建、`name conflict` 与 `rescue`。不能只看网格张数 |
+| 打不开、图半截或尺寸错误 | 缓冲长度、标称尺寸、写入返回码和磁盘实际长度 | 复制异常文件后检查 JPEG 是否可解、大小是否一致，区分驱动输出与写盘失败。不要在原文件上反复另存 |
+| 成片方向与手机界面不一致 | `SHOT ORIENT`、EXIF、`jpegmeta.cpp`、界面方向选项 | 分别读源文件和成片的像素尺寸与 EXIF，再比各查看器是否自动转正。锁定界面方向不等于锁定传感器 |
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| 变焦拖动卡/跳/最后不生效 | ZOOM send first、ZOOM -> sends/maxAck、m_zoomInFlight/Sent | 单飞回执/25ms；另见docs/81：每拍三条GLOG同步flush拖慢；现已每手势摘要；若maxAck大查相机回执/引擎合并 |
-| 变焦后AF锁丢/反复对焦 | cancelAfForZoomChange、AF日志 | 设计：成功锁保留；若错误取消看m_af分支/改坏；不要退回旧的“完全 no-op”做法 |
-| 变焦百分比显示但画面没变 | OPEN后maxZoom、ZOOM raw/applied、maxZoomSnap | maxZoom=0/未就绪、raw计算、旧相机重置；日志raw和applied |
-| 闪光/EV/WB/ISO等改不动 | 能力快照、选项页命中、SET日志、applyAll | 选项没显示/点击坐标错、相机不支持、值未下发/重放；N8能力门控 |
-| 对焦档选了超焦/无穷远但框显示在点 | m_afPt/m_afHasPoint、ROI日志、roiAllowed | 特殊焦段不设ROI；应清点/不画触点点；若还画查分支 |
-| 尺寸页空白/缺选项/点不动 | SURF/OPT tap/RSP paint、openOpt deferred日志、m_sizesSnap | 过渡态建页被延迟修复；空快照防御；页面已关闭回主；隐藏行误点修复；先确认新包日志 |
-| 尺寸切换后自动变回 | RESIZE/SIZE CHOICE/m_resChoice/resFor/m_capSizeSnap | 保存值不支持/N8尺寸校正/自动档记忆/resize尝试；看Ready日志 |
-| 快速切尺寸后相机卡死/打不开 | OPEN/STATE/SURF、pending | 旧Opening/pending死锁；重复打开/DEFERRED/后台竞态；查日志+源码第04/09章 |
-| 画质/调整滑块无效果/卡顿 | CmdSetJpegQuality/CmdSetImageAdjust、SET日志、m_adjPaintT | 未发、被覆盖、预览近似不是成片；拖动合并定时器；看当前是否处于调整面板 |
-| 设置滚动后误触/点不到 | 代码滚动门、RELEASE坐标 | 设置页需要m_setScroll==m_scroll0才settingsTap；滚动后回手防误触；检查节点 |
-| 屏幕常亮仍自动变暗/耗电 | applyScreenBoost/onBoostTick/m_boostT | 只防息屏，不提高亮度；后台停止；查看系统自动亮度/省电 |
-| 构图线无效/画进照片 | drawCompOverlay与绘制层 | 只在取景叠层，不进照片；检查设置值/开关 |
-| 夜景/拍照模式异常 | m_mode、setMode/openEngine、setScene日志 | 切换需要重开/重放；夜景不改尺寸（旧说法不成立）；看当前模式/能力 |
+详见第 06 章的采集和写入分段。
 
-## D.6 冲洗/LUT/NR
+## D.4 对焦
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| LUT选择失败/提示加载失败 | LUTLOAD rejected、文件大小/格式 | >上限、格式不支持、N不是2..65、网格缺失；用标准cube排查 |
-| LUT加载很慢/第二次不变快 | LUTLOADCACHE/缓存目录 | 缓存未命中/mtime-size变/缓存目录不可写/存储慢；缓存只增/键弱历史项 |
-| 取景套LUT与否/成片是否套色 | m_lutPreview、lutApplies、SETLUT、DEV/LUT FINAL | 预览开关只影响取景；成片仍用LUT；像素>12MP/无效不套；区分预览/成片 |
-| 取景套LUT很卡 | 小字提示、关闭预览测试、CPU | 实时逐帧套LUT成本高；关预览仍成片套；不要直接改成常开/更大图 |
-| 成片颜色不对/花屏/偏色 | LUTLOAD/缓存/domain、最终文件、NR | 坏cube/缓存坏/算法溢出/预览≠成片；清lutcache、换标准LUT对比；检查成片是否全尺寸 |
-| 降噪很弱/很强/预览与成片不一致 | noisered参数、refWidth、nrApply/预览/成片 | 负档成片强度与预览半径下限不同（预览下限1）；eps/r/rc范围；不要只改预览或成片一边；内存不足跳过会有日志 |
-| 冲洗页卡住/转圈不停 | dev日志、lutDone/ok、jobId、m_devFinalizing/ConfirmWait | 旧job迟到、失败无回调、等待定稿、取消/离开未清busy；查FINAL提交/结束/错误清理 |
-| 确定/返回没反应或卡 | confirmDev条件、m_devBusy/finalizing/confirmWait/fileReady、DEV confirm日志 | 定稿中应等待；文件未ready/读秒/异常；只有符合条件才继续；别把等待当死锁 |
-| 成片被删/原片没了 | DEV confirm choice、devCleanupFiles、返回/读秒日志 | 用户选only成片/原片、旧choice残留（已修）、取消倒计时误删（已修）；保护数据先备份/复现日志 |
-| 冲洗页留下nr0/tmp或残留占空间 | devCleanupFiles/离开SDev、启动sweep日志 | 未正常离开/被杀；启动严格清扫；只清派生不碰原片/最终成片；离开清理路径 |
-| 新照片继承旧成片/.nr0 | DCM编号、派生文件、devCleanup | 查重只查原片名（历史低概率）；手动删除成片派生/修代码需同时保护用户数据 |
-| 外置LUT安装器冲突 | 程序管理、Pcam_LUTs | 已停发；卸载后重装；不要分发；用内置版或手动cube |
-| E盘离线后LUT自动关且不恢复 | LUT scan日志、m_lutOn/m_lutPath、ini | 离线时防假装启用而turn off，save可能持久化；插回/重选LUT；改进需设计不误保存 |
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| 点击不绿，红框持续或回调失败 | `AF start`、`OptimalFocus`、错误码、`m_afRetry`、`onAfDone` | 同一距离改用高反差目标并对照低照。按尝试号、范围、区域和结果归组。驱动事件条数不能直接算拍摄失败率 |
+| 808 连续点焦后没有新的对焦事件 | `window_focus.inc`、尝试号、投递返回值、旧延时 | 先区分命令没入队和设备回调迟到。投递被拒后应清理旧延时。重试点焦、松半按和取消拍摄分别复验 |
+| 808 点按后框扩大一次 | `m_afRetry`、`setFocusBox`、焦段设置 | 在允许框选重试时变化的是区域。只扩大区域后无需重复设置原焦段。观察真正改变焦段后的恢复，不能删掉所有恢复 |
+| N8 与 808 重试行为不同 | ROI 能力、Normal、Hyperfocal、`m_afFallback` | N8 有真实焦段回退与恢复，不能套用 808 框选逻辑。测成功、失败、切换页面和新拍摄 |
+| 对焦失败却拍了一张 | `AF failed (shoot pending)`、`afterAfCapture` | 已有拍摄意图时可走约 100 ms 后拍摄的分支。与采集失败后的补拍区分，未按快门时不应无故发起采集 |
+| 成功后成片仍糊 | 锁焦点、锁焦到采集间隔、曝光、是否移动、变焦 | 用固定目标与相同照明对照原片和成片。查是否沿用旧锁、场景移动、低照模糊或查看器仍在放大预览 |
+| 连点后旧点变绿 | `m_afAttemptSnap`、`m_afRetargetPending`、`afRetargetStart` | 区分正在排空旧尝试和已启动新尝试。旧结果不得改新点、响铃或触发旧快门 |
+| 变焦或切页后一直重新对焦 | `cancelAfForZoomChange`、`afRelock`、`m_shootAfterAf` | 已锁焦与进行中的尝试分开。对照变焦结束、前台恢复、等待快门及半按松键 |
+| 焦段预设不显示点框，辅助灯行为异常 | `m_afHasPoint`、`afLightDesired`、`m_afLightTmp`、模式回读 | 超焦和无穷远等预设不等同点区域。确认模式、灯开关和临时状态是否按成功、失败及取消各自恢复 |
 
-## D.7 素材库
+详见第 07 章。
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| 素材库一直灰格/thumb不出来 | GAL日志、m_galThumbs、m_galBad、线程 | 大量图/超100淘汰、线程在跑/坏图、退出未回收、OOM；查历史修复记录 |
-| 图很糊/放大才清楚 | 当前倍率、GAL quick/full/refine、m_galZoom>1.01 | 600基准先显示；放大才触发全尺寸/refine；1×只quick全尺寸是资源取舍；quick失败可能停600（历史） |
-| 放大卡顿/内存暴涨/OOM | GAL hi-res日志、线程数量、zoom、原图尺寸 | 全尺寸RGBA~48MB；quick+refine峰值大；只在放大时refine；OOM检查/释放旧图；单槽不可中断 |
-| 切图闪错图/旧图覆盖 | GAL日志、idx/path校验、m_galHiDec | 线程迟到结果未校验；当前结果检查path/index/zoom；refine路径校验；不要删守卫 |
-| 退出素材库卡/内存不降 | closeGallery/requestStop/m_galT、线程finished | read不可立即取消；读出后清图；停止全部 decoder；等线程回收；不要terminate |
-| >100张后部分永不加载 | 缓存上限/淘汰/坏图重试 | m_galThumbs限制约100、超限淘汰最远；坏图m_galBad防无限重试；检查逻辑 |
-| 竖拍旋转方向错/裁剪 | EXIF orientation、galleryHiTargetFor、jpegOrientImage | 目标尺寸/缩放按转正后；读/旋转后stop要丢图；显示规则另有冲洗页产品约定 |
-| 删除/保存与库计数不一致 | galleryTap删除逻辑、派生文件、scanGallery | 删除是否清派生、是否只在原片；扫描过滤派生；重扫描同步列表；低概率历史项 |
+## D.5 变焦、拍摄参数与设置
 
-## D.8 界面/输入/物理键
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| 变焦拖动跳档，松手没到位 | `ZOOM send first`、`maxAck`、808 的 `m_zoomTransfer`、N8 的 `m_zoomInFlight`、`onZoomApplied` | 核对四个参数 requested、applied、status、ticket。只允许有效票据完成当前发送。测同档移动、反向、失败回读和重开 |
+| 百分比变了但画面没变 | `m_maxZoomSnap`、原始变焦档、界面方向和回执 | 比较设备上限、实际下发和回读值，检查当前尺寸。竖屏上滑放大，滑条及命中映射一起检查 |
+| 六键滚轮起步停一下或不跟手 | 首次移动、起滑阈值、字形缓存、帧更新时间 | 测纯纵向、轻微横抖、快速反向和马上松手。808 检查实时取景，N8 按独立容差核对。不能为减少绘制冻结调参期间的画面 |
+| 闪光、EV、ISO、白平衡、ND 不生效 | 能力快照、`SET`、`applyAll`、回读 | 区分未命中、设备未支持、命令未发和重开后漏重放。ND 等机型相关选项只在实际支持的配置验证 |
+| 画质或调整三滑块不生效 | `CmdSetJpegQuality`、`CmdSetImageAdjust`、`m_adjPaintT` | 两机调整拖动约 16 ms 合并重绘，和变焦的 25 ms 分开看，松手还应最终刷新。看实际下发、预览与成片。失焦时核对撤销和恢复 |
+| 尺寸页有完整胶囊但缺字 | `pid=42`、`surf=5`、`OPT tap kind=6`、`UI pose` 和同进程截图 | 看「自动」是否完整、MP 和列标题是否可读。对照同方向取景栏、初次进入、再次进入和后台返回。字体注册成功和字高正常不能证明可见。退出 Pcam 再打开曾恢复。参见记录 710、711 和 714 |
+| 刚改尺寸又点长条，空白或开错页 | `OPTOPEN(6)`、`m_openSizeAfterReady`、`m_sizesSnap` | 过渡期推迟建页。Ready 后打开仍有效的请求，改点其他页面或切后台应取消。若列表马上关掉，查松手和空白区命中 |
+| 尺寸自动变回、重复校正 | `SIZE CHOICE`、`RESIZE`、`m_resChoice`、`m_capSizeSnap`、`m_resizeGaveUp` | 比较保存选择与机型允许尺寸。达到校正上限应停，尺寸匹配或用户改选才重新获得预算 |
+| 设置第一列滚动后误选 | `m_setScroll`、`m_scroll0`、`settingsTap`、触摸与合成鼠标 | 点停、真实滑动、横抖、返回和明确点按分组。用同轨迹与 LUT 列表比较，不用回到起点就推定未滑动 |
+| 方向、噪点等改完重启丢失 | `pcam.ini`、`loadSettings`、`saveSettings`、`SettingsWriter` | 核对最终设置快照、磁盘可写性、后台合并和退出等待。六个参数滚轮连续换档后约 200 ms 合并写入，另测离页、后台和退出前的补写。先备份设置，再用隔离样本测试缺键与非法值 |
+| 直方图或构图线显示异常 | 曝光补偿页、常驻开关、`drawCompOverlay` | 常驻关闭时曝光补偿页仍可有直方图。构图线是取景叠层，打开磁盘照片复核。旋转后检查左上角和变焦条 |
+| 开常亮仍然变暗，夜景模式看似未切换 | `applyScreenBoost`、`onBoostTick`、`m_mode`、场景回读 | 防息屏和系统亮度策略分别看。夜景查模式是否成功重放，不按尺寸变化猜测 |
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| 半按/全按实体相机键不灵敏或失灵 | HWKEY日志、m_keys/captureKeys、foreground、页面/面板 | 后台切换后键捕获漏恢复；半按粘滞；页面过滤；当前已在前后台/Ready补；0xe2/0xb4角色 |
-| 半按松手后拍后不重对 | m_afterShotHalf、hwKey release分支 | 历史修复：不可在hwKey顶部无条件清afterShotHalf；只在被页面/adj拦截释放时清；正常路径保留 |
-| 按住半键切页再回来异常 | hwKey keyBlocked、openSurface、m_halfDown | 释放事件被拦截；顶半按复位+越页清；注意与afterShotHalf区别 |
-| 触摸与鼠标双触发/列表回弹 | m_touchScrolledList / m_touchTapHandled / event触摸 | Symbian SDK双发；Touch滚动后合成Mouse不得拉回；切页清去重标志 |
-| 页面选项点击错/点不动 | draw/hit坐标、滚动offset、可见性、m_drag/tapDist、m_scroll0 | 隐藏行误点修过；滚动后回手防误触；draw/hit不一致；列表惯性期间不点 |
-| 页面自动关闭/找不到 | SURF/OPT tap/SURF日志 | 多数是用户点空白/边缘返回；区分是否真的自动；transition延后页 |
-| 提示条/文字不刷新 | m_msgT/dirtyAll/update区域 | 局部更新漏区/Symbian raster不稳；按页整屏/缓存脏标志 |
-| 画面调整滑块卡/不跟手 | m_adjPaintT、m_adjOpen、触摸路径 | 拖动合并25ms；面板打开时隔离其它按钮；动效/绘制负载 |
-| 屏幕常亮不生效/自动亮度 | applyScreenBoost/onBoostTick、系统 | 只防息屏，不控亮度；设置说明历史不符 |
-| 导出日志失败/找到旧文件 | exportDiagLog、diag路径、pcam.log最新会话 | 无法写diag提示；旧diag是副本；先看pcam.log新会话/日志增长 |
+详见第 08 章。
 
-## D.9 声音/诊断/构建/发布
+## D.6 冲图、LUT、质感与文件事务
 
-| 症状 | 优先看什么 | 常见原因/动作 |
-|---|---|---|
-| 无快门声/对焦声 | tone日志、m_sound/m_afSound、USB大容量/后台 | MdaAudio会话需reset；音量档位/系统静音；Tone::prepare/ready竞争；别用旧initialized状态 |
-| 对焦音/快门声时有时无 | FOREGROUND、Tone reset、log | 切后台/USB后需重建；播放时prepare/ready/replay状态；查Tone实现 |
-| 日志丢失/旧 | glog rotate、导出时机 | rotate/锁写入；崩溃未flush；复现后立即导出当前+old；多线程时序 |
-| 无法复现 | 日志时间/包/操作/环境 | 先核哈希/新包/是否旧diag；做操作录像/记录精确时间/多次；别把未复现当已修 |
-| 构建qmake/make失败 | SDK/QTDIR/PATH/.pro/工作树/返回码 | 环境路径；旧exe删除；完整错误输出；moc不同步；两树条件编译 |
-| 内置LUT数量校验失败 | builtin_luts/*.cube数量 | 内置需36；无内置变量是否正确；别把脚本失败当成功 |
-| 包大小/哈希不对 | OUT路径/旧文件/混淆内置无内置 | 复制改名到正式名；四包全量；mtime/hash/exe；不要旧包冒充 |
-| N8字体缺失/构建退出 | fonts目录/三个字体文件 | 缺一脚本退出；N8额外字体；源路径/工作树 |
-| 装错/旧包复现 | 包名/大小/哈希/安装时间/新日志标志 | 808/N8/内置/无内置核对；卸载重装；反馈最新日志；不假设用户已装新包 |
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| LUT 拒载、同名替换后没变化 | `LUTLOAD`、`LUTLOADCACHE`、路径、时间、字节数、DOMAIN | 两机文本上限 8 MiB，三维网格边长 2–65。查行数、数值、文件读取、缓存版本和源标记。不要先删除用户表 |
+| 808 刚入 LUT 页目录不全，换页后旧表回来 | `window_lut_library.inc`、目录任务与滚动状态、当前路径 | 区分启动快照、入库后台刷新和可重建缓存的延后写入。等滚动停止再查页面是否仍匹配。快换目录、前后台、同名换表分别测 |
+| 第一划选中了 LUT 或快选卡住 | `LUTGRID`、`moves`、`join`、`oldUp`、最后选择与后台结果 | 查合成鼠标及两列各自的起点。匹配断触纵移至少 28 像素。先高亮后加载，过期结果不能把当前选择改回旧表 |
+| 长表名不动、文字越界 | `onLutMarq`、`m_lutPickSaving`、转场和滚动状态 | 只在合适时机滚动选中长名。检查静止预览、保存、后台、冲图放大与离页，核对裁剪区域 |
+| 实时预览关闭但成片仍套色 | `m_lutPreview`、`lutApplies`、`m_lutOn` | 取景预览开关只控制实时显示。全尺寸 LUT 上限按实际像素，808 为 12,000,000，N8 为 9,000,000。还要看表有效性和内存 |
+| 冲图与两条择图路径颜色不同 | 是否同一原片、LUT、JPEG 质量、EXIF、拍摄调整和质感 | 冲图可叠加调整与质感。先把它们归零，用完全相同的原片对照。已经套色的 JPEG 再套一次会叠加 |
+| 双击没效果、保存错档 | `m_devShowLut`、`m_devNrZeroActive`、`m_nr`、`m_devOutNr` | 原片不显示质感。1 倍双击切换零档和最近调整。确认时看有效档位，区别零档备份和正在生成的任务 |
+| 双指放大仍在调质感，缩回后调不了 | `devZoomEvent`、`cancelDevZoomStroke`、`m_dz` | 第二指接管要撤销未提交的滑动。放大态单指移动，双击或手动回到 1 倍、松开归位后再用下一笔调节 |
+| 808 滑到 +50 后一捏合就停住或重启 | 捏合时刻、预览尺寸、零档与正档任务号、`stripe`、`PcamFinalInbox` | 一张样片曾在 818×460 预览上操作，写成功的仍是零档。先保留原片，比较零档在写与已写完两种时序。拍摄正档 Q100 走 Qt，未证实编码器是根因。对照第 16 章 |
+| 原片放到最大仍糊 | `devZoomSource`、`devZoomPixels`、`DevZoomDec`、`onDevZoomHiTick` | 区分原 JPEG 与成片共享像素。超过 4.01 倍停稳后查预算、解码和错代结果。最高倍率不保证源文件有更多细节 |
+| 正档颗粒粗，关闭噪点后还锐化 | `grainEnabled`、`grainSpacing`、`positiveUsmGain`、`NR sharpen only` | 关闭仅取消正档合成颗粒，锐化保留。颗粒按原始像素总数插值。用同一尺寸和质量实看原图裁片，不按旧宽度公式判断 |
+| 负档变化小、看起来被跳过 | `nrApply`、`refWidth`、分配失败、降级和有效档位 | 预览与全图采样不同，内存紧张时查实际返回和降级提示。对照零档、负档及文件，检查最终保存选择 |
+| 按确定一直转圈 | `confirmDev`、`m_devFileReady`、`m_devFinalizing`、`m_devConfirmWait`、`lutDone` | 区分原片未落盘、零档备份、全图处理、编码与写入。仅留原片可撤销不需要的工作。检查任务超时、重排和退出路径 |
+| 808 日志已保存，界面还在等 | `JPEG stage`、`encodeOverlap`、`tailVerify`、`posted`、`PcamFinalInbox` | 编码与写入有重叠。分开核对写盘结果、通知是否投递、约一秒兜底取回和页面是否仍接收同一任务。原片写入另查 D.3 |
+| 808 零档很快，第一次拖离零档反而慢 | `.nr0`、原片、LUT、质量、任务号和备份时间 | 首次调离才按需备份。手动回零先用预览，再核对确认时的实际文件。换入空备份、旧备份，确保不能错误提交 |
+| 取消键灰、全部删除慢、删除后又出现 | `devCancelAllowed`、`m_devCancel`、`m_discardRequested`、`DEV cleanup` | N8 先等原片就绪。808 可提前受理 X 和中断，文件操作仍要等写入、读者退出和身份复核。查每个删除结果与重试，成片通知不能抢先使页面退出 |
+| 比较按钮变灰、文字偏色、竖屏圆钮误触 | 启用条件、`drawDev`、`devTap`、当前方向 | 可操作为金底深字，未就绪仍有灰色。竖屏四选项 134×50，右列到圆钮热区 10 像素。先核对包和状态，再点边界 |
+| 808 点 X 后好久才出现弹层，或中断后双击没效果 | 面板首绘、读秒起点、中断键按下位置和时间 | 先预绘面板，完整画面后再计 5 秒。中断后原位置短时间过滤连点，换位置对照。按钮可见高度为 38 像素，上方另有 10 像素触区 |
+| 选表后保存提示慢、失败或不解锁 | `m_lutPickInputStamp`、`startLutPickPrep`、`onLutPickPrepDone`、`m_lutPickSaving` | 808 静置 1,600 ms 自动预执行，主动保存可提前开始。N8 由明确保存触发。区分源图被替换、像素或内存超限、占名失败和旧任务回调 |
+| 808 从 A 切 B 立刻保存却又读图，或旧进度回来 | `DevPickSource`、`DevCommitGate`、`takePickReceipt`、源标记 | 核对 B 的预读是否仍有效、A 何时退出、当前提交资格和实际输出。旧结果不得解锁或覆盖 B，漏通知时查看保存回执 |
+| 择色套图成功却找不到新图 | `onLutPickSaveDone`、`m_galReopenPath`、`finishGalleryOpen` | 成功应按新成片绝对路径重扫定位，取消才回到来源。若在后台，回前台再查扫描。防止两卷同名掩盖 |
+| 成片备注不显示 | `jpegMakeExifLutNoteSegment`、ImageDescription、XPTitle、XPComment | 核查磁盘成片的 EXIF 和查看器支持字段。原片直出不应加成片备注 |
+| 原片或成片消失，遗留 `.nr0`、`.old`、`.pickprep` | 保留选择、实际路径、`devCleanupFiles`、改名和回滚结果 | 立即保护所有相关文件。区分用户选择、未完成提交、旧备份和清理失败。先按任务身份核实，不用通配符清空目录 |
+| 808 仅存成片后原片仍在，或仅存原片时等待 | `DevShotFiles`、成片校验、原片绝对路径、时间与长度 | 先核实是否因检测到原片变化而主动保留。仅存原片先撤销再等写入结束。按会话追踪未清理项，超过 8 个未结任务再查限定名称扫描 |
 
-## D.10 近期同版修订速查
+按保留选项先查第 10 章，再查第 11 章的 LUT 输入。
 
-| 症状 | 优先看什么 | 当前行为/动作 |
-|---|---|---|
-| 拍照后立即锁屏/切后台丢片或假失败 | `FOREGROUND LOST during capture`、`BG_CAPTURE terminal`、`SHOT_BG`、CAPWRITE、captured err | 当前版本拍摄在途延迟关相机；后台终态保留原片（跳过LUT/预览/定稿），回前台前已终态则正常流程；验证日志顺序与图库原片 |
-| 冲洗页返回取景卡“加载传感器”1–2秒且整体卡 | `SURF 3 -> 0` 到 `RAIL latest thumb` 间隔、VF first frame、RSP paint | 已知主因：refreshRailLatest同步全目录Time排序+缩略图解码阻塞UI；当前用 m_railLatestHint 直接取最新jpg避免扫描，全删/删除/首次走回退；详见docs/79 |
-| 5MP正档质感颗粒/锐化比12MP明显粗硬 | `NR grain size=... usmGain=...`日志、正档+50对比 | 正档颗粒格距与USM增益均按w/4000缩放、按Q80/90/100微调；负档减噪不动；详见docs/80 |
-| 想关日志/日志影响取景变焦性能 | 设置→运行日志→启用/关闭；pcam.ini logEnabled | 关闭时GLOG宏先判原子开关再求值，无锁短路；不开文件/不写启动日志；已有日志保留、下次按上次选择；导出提示先启用；详见docs/82 |
-| 想知道LUT成片用了哪个LUT | DCM_xxxx_LUT.jpg 的属性/EXIF（ImageDescription/标题/备注） | 当前LUT成片写 `LUT: <名称>`（IFD0 ImageDescription+XPTitle+XPComment，中文UTF-16LE）；原片不写；详见docs/83 |
-| 正常使用取景小卡 | `VF first frame`/avg fps、`RSP paint`、`camengine`帧路径 | 取景帧三槽 ring 避免每帧 detach；2026-12-22 用户反馈“流畅度提升明显”；异常只回退 camengine 两文件 |
-| 冲洗中/保存高清成片时完全无法退出 | `m_devBusy/m_devConfirmWait/m_devFileReady`、取消图标亮度 | 原片落盘前取消仍暗（不碰CapWriter）；落盘后即使忙/等定稿也可点取消进5秒读秒；读秒期间lutDone不抢跑确认/离页 |
-| 被其它App抢相机后打开行为变差/方向优化永久没了 | `CAMERA LOST`、`camera taken by another app`、`m_triedBaseline` | 已修：onLost 不消耗唯一基线降级，改为一次600ms无降级自愈；恢复失败只报错不降级；其它Failed仍一次降级 |
-| `RESIZE: giving up` 一直刷 | `m_resizeTries/m_resizeGaveUp`、尺寸匹配/手动选尺寸 | 已修：到上限只记一次并封顶；尺寸匹配或手动选尺寸清标志重给预算 |
-| 冲洗读秒中已删照片又出现 | `DEV cancel requested`、`CAPTURE buffer/CAPWRITE`、`DEV cleanup` | 若原片写盘途中被取消可触发CapWriter迟到rename；当前devCancelAllowed要求m_devFileReady，不要在写盘途中开放取消，除非引擎实现正式取消serial协议 |
+## D.7 素材库网格、单张与删除
 
-## D.11 处理优先级速记
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| 快划却进入单张，随后像是划不动 | `GRID`、`short`、`tap`、`moves`、`peak`、`join`、开始单图解码的索引 | 先确认还在网格还是已经开图。检查两段间隔是否在 24 ms 内、网格纵向差是否至少 48 像素、通道与方向是否匹配。不要把所有零位移都当作误触 |
+| 横屏同列反复快划到顶底后误开 | `GRID primary only`、`GRID boundary echo`、`tail`、`scroll` | 用 29、27、30 ms 三例回放。横屏起点横差至多 96 像素才放宽到 620 ms。边界短触保护另限距离、时间、相同滚动位置且只补一次 |
+| 快划后点停、选图反常 | `stop`、`echo`、`short`、`tail`、`chain` | 先验点停不选图。真实快划后，44 ms 以内的无移动残段有保护，连续两段后还要看 45–56 ms 的附加条件。停稳后用普通和极短点按作对照 |
+| 接力滑动停住、误开或突然反向跳 | `GRID samples`、`GRID handover`、`id`、`mixed` | 核对新指自己的起点与位移。模拟旧指静止、同帧换指和鼠标先松，再反向滑、回顶和选图。不要把两指间距用作滑动量 |
+| 整页不响应，连返回都失灵 | `expireGridStroke`、`observeGridPointer`、`TouchUpdate`、心跳、旋转和硬件键 | 区分触点状态卡住、短暂阻塞和主循环完全停止。配对鼠标尾缺失、已取消和无后续输入的检查阈值为 90、280、1,800 ms。若没有新触点上报，程序不能凭空还原位移 |
+| 顶栏不能回顶，头一行误开 | `GRID header`、`back`、`m_galScroll`、`GalleryLayout` | 在非返回顶栏区域双击，核对偏移归零、没有开图。再点左上返回，测两个竖屏方向与横屏，不能只测返回分支 |
+| 808 右侧没有滑块，或拖到右缘却没接管 | 列表是否超过一屏、按下点、滑块上下界、`gridinput_p.inc` | 超过一屏的网格才显示约 6 像素宽的滑块。须从滑块附近 14 像素触带起按。拖动到首末行松手不续滑，普通滑动进入触带不应改为拖滑块 |
+| 似乎要等缩略图加载完才可滑 | `onGalTick`、`m_thumbDec`、`GRID`、重绘和解码时间 | 分离后台解码耗时和 UI 输入空窗。检查滚动中是否仍有输入，停止后是否恢复派发。808 另测同屏前两张冷、其余热。先查最多九项缓存命中，未命中的仍由一条线程处理 |
+| 图片多时部分永远空白、同名替图不更新 | `m_galThumbs`、`m_galThumbStamps`、`m_galBad`、`m_galFullBad` | 两机内存缩略图按路径保留，超 12 张淘汰远项。另查文件时间、长度、磁盘缓存和坏图状态。不能按早期“约 100 张缓存”推断 |
+| 文件名太亮、看不清末尾 | 当前文件、长名省略、字体和方向缓存 | 现行颜色 `#E8BD53`，透明通道 173/255，约 68%。查实际绘制区域、背景和文字墨迹。 |
+| 入口不显示，网格一起空白 | `RAIL latest thumb`、`RAIL button draw`、`GAL grid draw` | 分别看最新照片路径、任务完成、64×64 实绘和首屏每格。进网格时确认同图读取交接，区分冷读与盘命中 |
+| 拍完两张又被重读 | `DEV shot cards`、`GAL kept cards`、`GAL thumb worker` | 先查保留选择和工作线程是否来得及生成，再查入表、12 张容量与被淘汰、写盘中断或同名替换。分别计入口与两张卡 |
+| 808 打开慢、画面久久不清 | `GAL select`、`GAL job`、`GAL paint`、`pressMs` | 分首次、回看和读图中立即放大。1200 万像素以内核源尺寸。入队、解码、接收、绘制各计一次。只画过小图不算完整 |
+| 最大倍率双击复原卡 | `GAL cost`、`GAL fit end`、`DEV fit end` | 先查双击是否识别，再区分请求、调度、绘制与末帧。转屏、提前放大、平移边界后再试。检查相邻帧而非只看总时间 |
+| 反向横屏图片有，字消失 | `UI pose`、`transformedText`、`uiInk`、设置说明前缀 | 用同一页两侧横屏截图按 180 度对齐，查标题、说明、文件名和按钮。分别核实绘制和命中 |
+| 单图方向错或转屏换了照片 | EXIF、`finalTarget`、`jpegOrientImage`、逻辑视口 | 取 1 至 8 各方向样本，核转正尺寸与实际路径。N8 再查 `galleryHiTargetFor` |
+| 第二次删没有反应 | `deleteNeedsFrame`、`coolingDown`、扫描和待删状态 | 450 ms、新按下和实际画出的可信图像都要满足。无图时应显示加载状态，禁止把被拦点击延后执行 |
+| 文件还在或删后仍显示旧图 | `GAL delete OK`、`RAIL deleted image retired`、`RAIL button draw` | 对照实际目录、回读和入口文件名。受理后等本张解码器退出的待删有 5 秒上限。存储查询失败不能当作缺失。疑似误删时先停止写入并备份 |
+| 套色返回只有双指可用 | `LUTPICK save done`、`LUTCOLOR cancel`、`GAL select`、原触点与释放页 | 保存和取消分别试。再操作单指返回、上栏、换图、双击。查余指、切页保护与重新索引，保留真实文件，别用反复删除验证 |
+| 写入成功但最终图迟到 | `prepId`、`layer=render`、`layer=final` | 保存回执、暂显的输出像素和从文件解出的完整结果是三个时点，预处理时间也单列 |
+| 扫描后数量不对、旧 HDR 名称还在 | `scanGallery`、两卷绝对路径、`m_galReopenPath` | 扫描照片目录只读，同名合并，优先检查卡与明确重开的目标。旧 HDR 式样也可能是导入照片，现行不按名称自动删除 |
+| 退出图库慢、内存仍高 | `closeGallery`、`requestStop`、`m_galT`、解码线程完成 | 停止请求与文件关闭有时间差。808 查 `PcamGalleryJob` 尚未退出的旧任务及 `PcamResources` 占用。区分保留的缩略图缓存和仍在运行的全图任务，不通过强杀线程释放文件 |
 
-- 先保数据：别删原片/成片/ini/LUT；备份后再复现。
-- 先抓证：日志/包哈希/操作时间线；不凭“应该”判断。
-- 先找层级：UI/状态/相机/写盘/冲洗/图库/资源/构建。
-- 先做最小单变量修复；不靠加延时；修后自查和真机回归；文档写“待验证”不夸大。
+先按第 09 章复现输入，再到第 12 章核对图片和显示身份。
+
+## D.8 界面、方向与物理键
+
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| 设置、返回、素材库第一次点没反应 | `INPUT guard`、`transition`、`tail`、`cooldown`、`RELEASE` | 808 另查 `PcamPagePolicy` 的首帧和安全导航条件。对照新按下、同一次的合成鼠标尾和轻微横抖。没有触摸压力证据时不能归因于按得太轻 |
+| 选项点错、自动关闭 | `SURF`、`OPT tap`、实际绘制和命中坐标 | 同步检查滚动偏移、隐藏区域、边缘返回、空白点击和转场期间的可见位置。核对最后进入的页面 |
+| 左侧动画不快，转屏有掉帧 | 准备、首次完成绘制、帧数和最大间隔 | 808 六键查 `kOptTransMs` 和实际绘制进度，N8 查灰底与滚轮图。转向、设置和图库另看页面动画。192 ms 是相应动画目标，不能换算成设备实帧 |
+| 解锁后先横再竖，按钮方向错 | 方向设置、前后台、`m_ui.pose`、触点是否结束 | 自动方向在唤醒有旧请求时延后 48 ms 取最新值。平放保持当前方向。检查旋转时是否有正在拍摄、拖动或保存的状态 |
+| 竖屏主按钮没换边、调整键过大 | 玻璃坐标、逻辑坐标、绘制与命中 | 快门、设置、素材库固定在玻璃。调整旋转为 34×56，侧键 56×34。顶部长条在三键对侧并排，确认两种竖握 |
+| 文字变粗、提示对不齐 | 方向字形缓存、真实墨迹、`drawLutCaption`、导出提示 | 区分字体度量和实际绘制墨迹。对照长短名、中英文、三方向。山景下方标签按 24 像素几何高度画半圆 |
+| 物理键失效、半按像粘住 | `HWKEY`、`captureKeys`、`hwKey`、`m_halfDown`、`m_afterShotHalf` | 检查回前台键捕获、面板拦截和松键清理。半按切页、拍后松键各测一次，避免一次复位伤及正常路径 |
+| 轻触就拍、导航键被当快门 | 实际扫描码和机型 | `0xe2` 是现有轻按拍摄入口，`0xb4` 不应触发拍摄。808 呼叫键 `0xc4` 另有对焦用途。不要用窗口失活推断锁屏键码 |
+
+详见第 09 章的触点接管。
+
+## D.9 声音、诊断、构建与发布
+
+| 症状 | 先找 | 验证与下一步 |
+| --- | --- | --- |
+| 没有快门或对焦声，后台回来偶发无声 | `Tone`、`m_sound`、`m_afSound`、准备和前后台 | 检查音量档、静音、USB 占用和音频会话重建。只有当前有效对焦结果才应给成功反馈 |
+| 日志自己关闭或重启后不记 | `logEnabled`、`m_logEnabled`、`glogEnabled()`、设置写入结果 | 区分配置、实际入队开关和磁盘是否可写。缺键默认启用。临时无法打开文件时不得把已开启偏好改成关闭 |
+| 导出文件像上次的，末尾没有最新操作 | 快照时间、`HISTORY`、`CURRENT`、`END`、`pcam.log.old` | 旧格式可能先新后旧。两次导出可部分重叠。按内部时间与当前会话去重，再找刚才可识别的操作 |
+| 导出点了没反应、找不到文件 | `exportDiagLog`、`DiagExportWriter`、`DIAG export`、`E:/Pcam/diag/` | 先启用日志。单次导出仍在运行或距上次受理不足 4 秒会忽略。检查空间、同名、手机时钟和后台结果，离开设置页后提示可能不可见 |
+| 日志突然断行、退出前没有尾部 | `glog.cpp`、`appendBounded`、`writeBatch`、`rotate` | 普通批次约 200 ms 或 4 KiB，队列和重试缓存各限 64 KiB。超过 256 KiB 后打开或下一批可能轮换。坏盘和强退都可能丢尾段 |
+| 长时间操作后句柄或堆计数持续上升 | 808 导出中的 `handles process`、`ui`、`allocatedCells`、`activeSave`、`detail`、`reservedKiB` | 每次显式导出采样一次。用同一包、同页静置后的多次读数比较。Windows 新事件线程约 44 字节的对照值不能当作手机每拍一张的增量。见第 14 章 |
+| 构建失败、MOC 不匹配或资源缺失 | 每包 `final_*.log`、项目表、MOC、qrc、Qt 与 SDK | 先找第一个构建错误。核对目标机型源码和编译输入、四参变焦回执、`shutdownForExit` 和 `commitPanelTap`。808 特别查是否漏同步 `window_*.inc`。N8 的主机资源工具与手机 Qt 依赖分开查 |
+| N8 字体缺失 | `fonts` 和 N8 安装清单 | 检查 `XiaoMiLanTingPro.ttf`、`Vision.ttf`、`Vision-Bold.ttf`，区分缺资源和旋转字形缓存问题 |
+| 安装包变小、LUT 数量异常、预览图像旧车 | `PCAM_NO_BUILTIN_LUT`、`packages_verified.txt`、`pcam.qrc` | 解包核对 36 / 0 个 LUT，`:/car.jpg` 应指向山景 `preview_340.jpg`。原始山景、无损中间图和旧车图留在本地。按组件解释体积差 |
+| 同名包仍复现旧错、升级结论不明 | 四包长度与 SHA-256、真机时间和新日志标识 | 按[第 15 章](15_维护流程、测试与发布.md)第 15.7 节与[根清单](../SHA256SUMS.txt)比对实际安装来源。文件同名或桌面测试通过，都不能代替在手机上重走同一条路径 |
+
+详见[第 13 章](13_日志、诊断与故障排查.md)、[第 17 章](17_工具手册与用途.md)。
+
+## D.10 一次操作跨多个模块时怎么查
+
+| 连续动作 | 先排除 | 再验证 |
+| --- | --- | --- |
+| 选尺寸，马上进设置，退出后画面空白 | D.5 查看延迟尺寸请求是否被撤销，D.8 看最终页面 | D.2 按 Ready、首帧和绘制顺序检查，区别空列表和停取景 |
+| 先点焦，按快门，切后台又迅速回来 | D.4 确认哪次焦点有拍摄意图，D.3 查快门是否真的提交 | 已发拍摄可安全收尾，尚未发出的自动补拍不能在回前台后复活 |
+| 冲图横滑中加入第二指，回 1 倍再确认 | D.6 比较进入前的档位和有效零档，核对缩放是否结束 | 原片、成片、预览和磁盘文件分别查。手势接管不能偷改质感 |
+| 从素材库选图套色，保存完成后立即删图 | D.6 查新目标是否成功提交，D.7 查重扫定位和解码句柄 | 删除授权必须对应此刻的明确目标，不能套用上一张的路径或索引 |
+| 快划到顶，短触后网格不再走，导出又像旧日志 | D.9 对时和去重，D.7 确认最后一次完整手势与是否进入单张 | 用同一列表冷、热缓存分别测试。比较短触、正常点按、返回和转向，保留未能解释的输入空窗 |
+| 808 慢卡首启点素材库，改点 LUT 库又退后台 | D.1 查恢复是否完成和请求取消，D.8 查页面首帧 | 回前台后不能被旧请求拉走，确认当前页和相机启停一致 |
+| 808 原片还在写，进冲图点 X 后立即中断 | D.6 查弹层首绘和意图，D.3 查写线程回执 | 同一张成功返回也不能恢复已中断的删除。另测写失败，先保护原片 |
+| 808 拖滑块到底，开单张马上放大、换图、返回 | D.7 查首次落点、路径、索引、倍率及旧任务是否退出 | 比较冷开和热开，旧结果不得闪回。多轮后在相同页面按 D.9 导出资源计数 |
+
+## D.11 排查优先级与自测
+
+1. 先保护数据。遇到误删、覆盖、未完成写入或无意补拍，先保留现场，停止用原件复现。
+2. 绑定安装包和会话。记录手机时间、设备、操作、频率、路径和最后一条有效证据。没有采到的事件写明未知。
+3. 找最早偏离预期的一步。把能证明的事实、可达风险和待验证推断分开写。
+4. 修一条路径，验证相反路径。对照真机和桌面记录，达到什么程度就写什么程度。
+
+**自测**　快划后看到一个耗时 821 ms 的缩略图任务，接着有心跳和按键，未再见完整手势。能否断定主线程因为解码卡死？先用哪两组表？
+
+**核对**　先用 D.9 确认日志会话完整，再查 D.7 的解码线程、事件编号、抬手和返回。后台耗时不能直接当成界面冻结时间。心跳和按键能排除整段持续完全停转，仍不能证明手势恢复或排除局部阻塞。
 
 ---
 
-[返回总目录](README.md) · [第13章 日志诊断](13_日志、诊断与故障排查.md) · [第15章 维护发布](15_维护流程、测试与发布.md)
+[总目录](README.md) · [第 13 章 日志诊断](13_日志、诊断与故障排查.md) · [第 14 章 并发与风险](14_并发、稳定性与风险分级.md) · [第 15 章 维护发布](15_维护流程、测试与发布.md) · [第 16 章 事故复盘](16_故障案例与排查实训.md)
