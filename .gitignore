@@ -25,3 +25,4 @@ __pycache__/
 *.pem
 *.pfx
 *.p12
+DeltaGrid-Vector-*.ttf

@@ -95,10 +95,7 @@ DCam_Looks_v0.9_beta.sis  原始滤镜安装包（下载备份）
 ### 4.1 前置条件
 
 1. **Symbian^3 SDK**（Nokia Belle / Anna SDK，含 Qt 4.7.4 与 GCCE 工具链 `qmake`、`make`、`makesis`、`signsis`）。原项目在 Linux 容器里用 `symbian-gcce` spec 编译。
-2. **中文字体（关键，缺一不可）**：原 UI 使用自带的 `DeltaGrid-Vector-*.ttf` 拉丁像素字体，**不含汉字字形**；不替换的话，汉化后所有中文都会显示成方块。
-   - 做法：把一款含 CJK 字形的 TrueType 字体放到 `dcam-zh/src/app/` 下，命名为 `DeltaGrid-Vector-Regular.ttf` 和 `DeltaGrid-Vector-Bold.ttf`（替换原字体）；
-   - 推荐：Noto Sans CJK / 思源黑体 / DroidSansFallbackFull / 微软雅黑（转 ttf）。
-   - 若想保留原 Δ 像素风格同时支持中文，可在 `main.cpp` 的 `loadFonts()` 里额外注册一款 CJK 字体作为回退（Qt 会在主字体缺字时回退）。
+2. **早期汉化所需字体**。上游源码未附带界面字体，旧工程预留了 `DeltaGrid-Vector-Regular.ttf` 和 `DeltaGrid-Vector-Bold.ttf` 两个文件名。早期汉化时需自行准备支持中文的字体。复现时请先核对字体授权，文件名不代表字体来源。当前 Pcam 的双机构建流程已不使用这两个文件，详见[字体和其他素材](../THIRD_PARTY_NOTICES.md)。
 
 ### 4.2 编译步骤（容器内，参考 `build/build_zh.sh`）
 

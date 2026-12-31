@@ -1804,7 +1804,7 @@ python -B -X utf8 ".\N8_port（N8移植版）\build_all.py" --both</code></pre>
 <pre class="powershell"><code>Get-ChildItem -LiteralPath $env:PCAM_OUT -Filter '*.sis' | Get-FileHash -Algorithm SHA256</code></pre>
 <p><span>项目校验清单</span>用于核对下载文件。编译时间戳、证书和签名都会影响自行构建的整包摘要。两机共用应用编号，安装时只选匹配机型的一包。</p>
 <h2 id="c03-s5">3.5　读懂一个容易混淆的目录</h2>
-<p>仓库里的下载件沿用原来的链接。构建脚本把新文件写到独立输出目录，名称可以与下载件不同。项目根清单核对四个现有下载件，教材目录的清单仅核对阅读资料。源码与资源清单另有 206 项，不包括打包工具和新生成的安装包。</p>
+<p>仓库里的下载件沿用原来的链接。构建脚本把新文件写到独立输出目录，名称可以与下载件不同。项目根清单核对四个现有下载件，教材目录的清单仅核对阅读资料。源码与资源清单另有 204 项，不包括打包工具和新生成的安装包。</p>
 <p>动手验证时，先找出手机对应的一行。下面以仓库根目录为起点，按清单原样解析文件名，对比实际下载文件。缺件会报错，不会改写任何文件。</p>
 <pre class="powershell"><code>Get-Content -Encoding UTF8 -LiteralPath '.\SHA256SUMS.txt' | ForEach-Object {
     if ($_ -notmatch '^([0-9A-Fa-f]{64})  (.+)$') { throw "Invalid entry" }

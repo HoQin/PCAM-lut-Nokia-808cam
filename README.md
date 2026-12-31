@@ -6,6 +6,8 @@
 
 Pcam 专注于静态照片。拍摄和处理都在手机上完成，无需联网。
 
+Pcam 应用程序基于 ΔOS team 的 ΔCam 修改，按 [GNU GPLv3](LICENSE) 发布。字体、图标和色表等素材的授权需分别核实。详见[项目来源、修改记录与第三方声明](THIRD_PARTY_NOTICES.md)。
+
 [图文使用指南 PDF](<docs（开发文档）/Pcam相机图文使用指南.pdf>) · [交互使用指南](<docs（开发文档）/Pcam相机图文使用指南_离线交互.html?raw=true>) · [下载离线维护教材](<Pcam全链路拆解维护教程（教材）/Pcam_双机维护自学教材.html?raw=true>)
 
 HTML 下载后可用浏览器离线打开。指南按相机界面讲操作，教材从拍一张照片开始，沿取景、对焦、文件写入和回看讲解维护方法。
@@ -70,4 +72,4 @@ Pcam 源自 Nokia 808 PureView 相机应用 [ΔCam（DCam）](https://github.com
 
 </details>
 
-感谢 ΔCam 原作者和贡献者。有关项目起点和第三方素材，请参阅[早期汉化记录](<docs（开发文档）/08_DCam汉化说明_最终版.md>)和[第三方来源与署名](THIRD_PARTY_NOTICES.md)。
+感谢 ΔOS team 和 ΔCam 的所有贡献者。有关项目起点和第三方素材，请参阅[早期汉化记录](<docs（开发文档）/08_DCam汉化说明_最终版.md>)和[第三方来源与署名](THIRD_PARTY_NOTICES.md)。
